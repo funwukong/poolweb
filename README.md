@@ -44,7 +44,7 @@ python3 poolweb.py --port 8899
 
 ### 4. 导出快照
 
-采集完成后点「导出 ainibox_source_pool.db.gz」下载快照。快照只含源表与片库目录（标题/海报/分类/源关系），不含播放地址，点播时回源取详情。导出前自动做完整性校验。
+采集完成后点「导出 fnstream_source_pool.db.gz」下载快照。快照只含源表与片库目录（标题/海报/分类/源关系），不含播放地址，点播时回源取详情。导出前自动做完整性校验。
 
 ### 5. 辅助 fnStream 源池管理上传
 
@@ -52,7 +52,7 @@ PoolWeb 做好的快照可以直接喂给 fnStream（飞流）源池，不用在
 
 1. 打开 fnStream 管理台 → 左侧「资源站」→ 页签「源池」，进入「源池控制台」。
 2. 点页签「导入资源」，在快照区二选一：
-   - **上传快照**：选 PoolWeb 导出的 `ainibox_source_pool.db.gz` 文件，点「上传快照」；
+   - **上传快照**：选 PoolWeb 导出的 `fnstream_source_pool.db.gz` 文件，点「上传快照」；
    - **填地址更新**：把快照放到可访问的 http(s) 地址，填入输入框点「更新快照」；可勾「每日自动同步快照」自动拉新版。
 3. 导入时 fnStream 校验表结构/meta/行数，备份换库、失败自动回滚，成功后自动切到「快照池」。
 4. 切到快照池后，聚合片库在「片库聚合」页签浏览点播，并按「策略与导出」页签的「聚合分流到各库」开关（默认开）分流进飞牛影视虚拟库卡（热门短剧/剧集/动漫/电影/综艺/少儿/纪录片），点开回源详情播放。
@@ -68,14 +68,14 @@ PoolWeb 做好的快照可以直接喂给 fnStream（飞流）源池，不用在
   3. 单个 py 蜘蛛 URL 与 py 列表（同上 txt/JSON）。
   4. idj 插件订阅 JSON：递归提取其中 CMS/py 源。
   5. m3u/txt 直播订阅：登记为直播源，不进片库采集。
-  6. `ainibox_source_pool.db.gz` 快照导入：合并源与片库后继续维护。
+  6. `fnstream_source_pool.db.gz` 快照导入：合并源与片库后继续维护。
   - 不支持/未识别的源在页面「登记不采集/不支持的源」区明确标记原因，不静默丢弃；形态未知的 http 地址暂按 CMS 候选导入并标记，体检验证。
 - **源管理**：启停、删除、单个/全部体检与采集。
 - **体检**：home/cat/detail/player 四段 + 健康分 0–100（四段权重 30/30/25/15，延迟扣分）+ 延迟，明细记入 checks 表。
 - **采集**：每分类页数可调（1–100），进度日志可见，可取消。CMS 走苹果 CMS `provide/vod` 接口 `ac=list` 分类分页，兼容 JSON 与 XML 返回；py 蜘蛛走 homeContent 拿分类、categoryContent 分页。
 - **归一去重**：标题 NFKC 全半角、繁简基础转换、去标点空格得 normTitle，按 normTitle+year 判重合并，`vid='v'+哈希前20位`，srcCount 统计源数。typeName 映射 9 分类码：dj 短剧（短剧/漫剧/AI漫剧）、ds 剧集（美剧/日剧/韩剧/陆剧/港剧/剧集/剧情）、dm 动漫（日漫/国漫/动漫/动画/特摄）、zy 综艺、dy 电影（动作/喜剧/恐怖/爱情/悬疑等）、se 少儿、jl 纪录片、ts 听书、other 其他。成人相关 typeName 不单独建类，按内容关键词归类，识别不了进 other。
 - **片库浏览**：标题搜索、分类筛选、分页、海报与源数展示。
-- **导出快照**：`ainibox_source_pool.db.gz`，schema 严格对齐样本（sources/videos/video_sources/checks/meta/android_metadata 及全部索引），checks 清空、detail/vodTime 清空、meta 写 snapshot_version/exported_at/计数/generator=PoolWeb，导出前 integrity_check，gzip 压缩。
+- **导出快照**：`fnstream_source_pool.db.gz`，schema 严格对齐样本（sources/videos/video_sources/checks/meta/android_metadata 及全部索引），checks 清空、detail/vodTime 清空、meta 写 snapshot_version/exported_at/计数/generator=PoolWeb，导出前 integrity_check，gzip 压缩。
 
 ## py 蜘蛛沙盒边界（重要）
 
@@ -93,7 +93,7 @@ PoolWeb 做好的快照可以直接喂给 fnStream（飞流）源池，不用在
 
 ## 与样本快照兼容性
 
-导出表结构、字段顺序、索引、meta 键、分类码与样本 `ainibox_source_pool.db.gz`（8 源/75747 片）一致；导入样本快照可继续体检采集再导出。工作库额外有 import_registry 登记表，导出时自动剔除，不进快照。
+导出表结构、字段顺序、索引、meta 键、分类码与样本 `fnstream_source_pool.db.gz`（8 源/75747 片）一致；导入样本快照可继续体检采集再导出。工作库额外有 import_registry 登记表，导出时自动剔除，不进快照。
 
 ## 已知限制
 
