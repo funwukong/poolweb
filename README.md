@@ -24,7 +24,7 @@ python3 poolweb.py --port 8899
 - **源管理**：启停、删除、单个/全部体检与采集。
 - **体检**：home/cat/detail/player 四段 + 健康分 0–100（四段权重 30/30/25/15，延迟扣分）+ 延迟，明细记入 checks 表。
 - **采集**：每分类页数可调（1–100），进度日志可见，可取消。CMS 走苹果 CMS `provide/vod` 接口 `ac=list` 分类分页，兼容 JSON 与 XML 返回；py 蜘蛛走 homeContent 拿分类、categoryContent 分页。
-- **归一去重**：标题 NFKC 全半角、繁简基础转换、去标点空格得 normTitle，按 normTitle+year 判重合并，`vid='v'+哈希前20位`，srcCount 统计源数。typeName 映射 9 分类码：dj 短剧（短剧/漫剧/AI漫剧）、ds 剧集（美剧/日剧/韩剧/陆剧/港剧/剧集/剧情）、dm 动漫（日漫/国漫/动漫/动画/特摄）、zy 综艺、dy 电影（动作/喜剧/恐怖/爱情/悬疑等）、se 少儿、jl 纪录片、ts 听书、other 其他。成人相关 typeName 不单独建类，按内容关键词归类，识别不了进 other。
+- **归一去重**：标题 NFKC 全半角、繁简基础转换、去标点空格得 normTitle，按 normTitle+year 判重合并，`vid='v'+哈希前20位`，srcCount 统计源数。typeName 映射 9 分类码：dj 短剧（短剧/漫剧/AI漫剧）、ds 剧集（美剧/日剧/韩剧/陆剧/港剧/剧集/剧情）、dm 动漫（日漫/国漫/动漫/动画/特摄）、zy 综艺、dy 电影（动作/喜剧/恐怖/爱情/悬疑等）、se 少儿、jl 纪录片、ts 听书、other 其他。按内容关键词归类，识别不了进 other。
 - **片库浏览**：标题搜索、分类筛选、分页、海报与源数展示。
 - **导出快照**：`fnstream_source_pool.db.gz`，schema 严格对齐样本（sources/videos/video_sources/checks/meta/android_metadata 及全部索引），checks 清空、detail/vodTime 清空、meta 写 snapshot_version/exported_at/计数/generator=PoolWeb，导出前 integrity_check，gzip 压缩。
 
