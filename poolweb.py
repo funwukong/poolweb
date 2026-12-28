@@ -11,7 +11,7 @@ import urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0-rebuild4"
+VERSION = "1.0.0-rebuild5"
 SNAPSHOT_FILENAME = "fnstream_source_pool.db.gz"
 MAX_SPIDER_BYTES = 2 * 1024 * 1024
 MAX_CONFIG_BYTES = 10 * 1024 * 1024
@@ -1143,6 +1143,31 @@ def _extract_idj(obj, origin, sources, registry, depth=0):
         if isinstance(v, (dict, list)):
             _extract_idj(v, origin, sources, registry, depth + 1)
 
+def tolerant_json_loads(raw):
+    """容错解析 TVBox 配置：# 注释行、// 与 /* */ 注释、尾逗号、非法转义(\' 等)。"""
+    try:
+        return json.loads(raw)
+    except Exception:
+        pass
+    cleaned = "\n".join(ln for ln in raw.splitlines()
+                          if not ln.strip().startswith("#"))
+    cleaned = re.sub(r"(?m)^\s*//.*$", "", cleaned)
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.S)
+    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+    # 非法转义成对扫描：\\? 等合法转义不动，\' \? 等非法转义去掉反斜杠
+    def _fix_escape(m):
+        c = m.group(1)
+        if c == "u":
+            return m.group(0) if re.fullmatch(r"[0-9a-fA-F]{4}", m.group(2) or "") else "u"
+        return m.group(0) if c in '"\\/bfnrt' else c
+    cleaned = re.sub(r"\\(u)([0-9a-fA-F]{0,4})|\\(.)",
+                     lambda m: _fix_escape(m) if m.group(1) else
+                     (m.group(0) if m.group(3) in '"\\/bfnrt' else m.group(3)), cleaned)
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        return None
+
 def parse_any_format(text, origin=""):
     """自动识别订阅格式。返回 {format, sources, registry, warehouses, counts}。
     sources 可采集(cms/py)，registry 为登记不采集(live/jar/unknown)，不静默丢弃。"""
@@ -1168,15 +1193,11 @@ def parse_any_format(text, origin=""):
                                         f"直播订阅只登记（{n} 个频道），不进片库采集", origin))
         result["counts"] = {"live": 1}
         return result
-    # JSON 类
-    cleaned = re.sub(r"(?m)^\s*//.*$", "", raw)
-    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.S)
-    try:
-        data = json.loads(cleaned)
-    except Exception:
-        data = None
+    # JSON 类（容错：#注释/非法转义/尾逗号，真实 TVBox 配置常见）
+    data = tolerant_json_loads(raw)
     if data is not None:
-        if isinstance(data, dict) and isinstance(data.get("sites"), list):
+        if isinstance(data, dict) and (isinstance(data.get("sites"), list)
+                                       or isinstance(data.get("urls"), list)):
             result["format"] = "TVBox配置"
             for site in data.get("sites") or []:
                 if not isinstance(site, dict):
@@ -1189,6 +1210,8 @@ def parse_any_format(text, origin=""):
                 if api.startswith("csp_"):
                     result["registry"].append(_reg(name, api, "jar", "unsupported", "JAR/csp_ 蜘蛛不支持采集", origin))
                     continue
+                if api.startswith(("./", "../")) and str(origin).startswith("http"):
+                    api = urllib.parse.urljoin(origin, api)
                 ext = site.get("ext") or ""
                 if not isinstance(ext, str):
                     ext = json.dumps(ext, ensure_ascii=False)
@@ -1471,18 +1494,23 @@ button{cursor:pointer;background:#2456a6}button:hover{background:#2f6fd0}
 table{width:100%;border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid #333;padding:6px;text-align:left;word-break:break-all}
 img.poster{width:54px;height:76px;object-fit:cover;border-radius:4px;background:#333}
 #log{white-space:pre-wrap;background:#000;padding:10px;border-radius:8px;max-height:260px;overflow:auto;font-size:12px}
-.ok{color:#5d5}.bad{color:#f66}.grid{display:flex;flex-wrap:wrap;gap:10px}.grid .card{flex:1;min-width:280px}</style></head>
+.ok{color:#5d5}.bad{color:#f66}button:disabled{opacity:.55;cursor:wait}
+#importStatus{display:none;border:1px solid #7a4a1e;border-radius:8px;padding:10px;margin:8px 0}
+.impbar{height:10px;background:#333;border-radius:5px;overflow:hidden;margin-top:6px}
+.impbar i{display:block;height:100%;width:35%;background:#2f6fd0;border-radius:5px;animation:impslide 1.1s infinite alternate}
+@keyframes impslide{from{margin-left:0}to{margin-left:65%}}.grid{display:flex;flex-wrap:wrap;gap:10px}.grid .card{flex:1;min-width:280px}</style></head>
 <body><h2>PoolWeb 源池工具</h2><div id="stats"></div>
 <div class="card"><h3>导入源</h3>
-<input id="cfgUrl" size="60" placeholder="TVBox 配置 URL"><button onclick="importUrl()">导入配置</button><br>
-<textarea id="cfgText" rows="4" cols="80" placeholder="或粘贴 TVBox 配置 JSON"></textarea><button onclick="importText()">粘贴导入</button>
+<input id="cfgUrl" size="60" placeholder="TVBox 配置 URL"><button class="impBtn" onclick="importUrl()">导入配置</button><br>
+<textarea id="cfgText" rows="4" cols="80" placeholder="或粘贴 TVBox 配置 JSON"></textarea><button class="impBtn" onclick="importText()">粘贴导入</button>
 <hr>手动加源：<input id="mName" placeholder="名称"><input id="mApi" size="50" placeholder="CMS 接口或 .py 蜘蛛地址">
 <select id="mKind"><option value="cms">CMS</option><option value="py">py 蜘蛛</option></select>
-<input id="mExt" placeholder="ext(可选)"><button onclick="addManual()">添加</button>
-<hr>导入配置文件：<input type="file" id="cfgFile"><button onclick="importCfgFile()">导入文件</button><br>导入已有快照：<input type="file" id="snapFile" accept=".gz,.db"><button onclick="importSnap()">导入快照</button>
+<input id="mExt" placeholder="ext(可选)"><button class="impBtn" onclick="addManual()">添加</button>
+<hr>导入配置文件：<input type="file" id="cfgFile"><button class="impBtn" onclick="importCfgFile()">导入文件</button><br>导入已有快照：<input type="file" id="snapFile" accept=".gz,.db"><button class="impBtn" onclick="importSnap()">导入快照</button>
 <hr>上传 py 蜘蛛（可多选/拖拽）：<input type="file" id="pyFiles" accept=".py" multiple>
-<button onclick="uploadPy()">上传登记</button>
+<button class="impBtn" onclick="uploadPy()">上传登记</button>
 <div id="pyDrop" style="border:1px dashed #555;border-radius:8px;padding:12px;margin:6px 0">把多个 .py 文件拖到这里上传</div>
+<div id="importStatus"></div>
 <div id="importResult" style="display:none;border:1px solid #2f6fd0;border-radius:8px;padding:10px;margin:8px 0"></div>
 <div id="registry"></div></div>
 <div class="card"><h3>源列表</h3>
@@ -1535,9 +1563,34 @@ img.poster{width:54px;height:76px;object-fit:cover;border-radius:4px;background:
 <button onclick="loadVideos(page+1)">下一页</button></div>
 <script>
 let page=1;
-async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET',
- headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
- const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);return d}
+async function api(path,body,timeoutMs){const ctl=new AbortController();
+ const timer=setTimeout(()=>ctl.abort(),timeoutMs||60000);let r;
+ try{r=await fetch(path,{method:body?'POST':'GET',signal:ctl.signal,
+  headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})}
+ catch(e){clearTimeout(timer);
+  throw new Error(e.name==='AbortError'?'请求超时（60秒），链接太慢或服务无响应，请重试':'网络请求失败：'+e.message)}
+ clearTimeout(timer);let d=null;const txt=await r.text();
+ try{d=JSON.parse(txt)}catch(e){}
+ if(!r.ok)throw new Error((d&&d.error)||('服务返回 '+r.status+(txt?('：'+txt.slice(0,200)):'')));
+ if(d===null)throw new Error('服务返回了非 JSON 内容，导入未完成');
+ return d}
+let impTimer=null;
+function importBusy(title){const box=document.getElementById('importStatus');box.style.display='block';
+ const t0=Date.now();
+ const tick=()=>{box.innerHTML='<b>'+esc(title)+' 导入中…</b> 已等待 '+Math.round((Date.now()-t0)/1000)+
+  ' 秒（最长 60 秒，超时会报错）<div class="impbar"><i></i></div>'};
+ tick();clearInterval(impTimer);impTimer=setInterval(tick,500);
+ document.querySelectorAll('.impBtn').forEach(b=>b.disabled=true);
+ document.getElementById('importResult').style.display='none';
+ box.scrollIntoView({behavior:'smooth',block:'nearest'})}
+function importDone(ok,title){clearInterval(impTimer);
+ document.querySelectorAll('.impBtn').forEach(b=>b.disabled=false);
+ const box=document.getElementById('importStatus');
+ box.innerHTML=ok?('<b class="ok">'+esc(title)+' 导入完成</b>，结果见下方')
+                 :('<b class="bad">'+esc(title)+' 导入失败</b>，原因见下方')}
+async function runImport(title,fn){importBusy(title);
+ try{const r=await fn();importDone(true,title);return r}
+ catch(e){importDone(false,title);showImportError(title,e);return null}}
 function log(m){document.getElementById('log').textContent+=m+'\\n'}
 function showImportResult(title,r){
  const box=document.getElementById('importResult');box.style.display='block';
@@ -1556,9 +1609,11 @@ function showImportResult(title,r){
  if(after)h+='片库变化：源 '+(before?before.sources:'?')+'→'+after.sources+'，片目 '+(before?before.videos:'?')+'→'+after.videos+'，对应关系 '+(before?before.video_sources:'?')+'→'+after.video_sources+'<br>';
  (r.warehouses||[]).forEach(w=>{h+='多仓「'+esc(w.warehouse)+'」：'+(w.error?('失败 '+esc(w.error)):('新增源 '+(w.added||0)+' 个，登记 '+(w.registered||0)+' 个'))+'<br>'});
  if(r.results)h+=r.results.map(x=>esc(x.filename)+'：'+(x.ok?('成功'+(x.added?'（新增源）':'（重复）')):('失败 '+esc(x.error)))).join('<br>');
- box.innerHTML=h;log('导入结果已显示在导入区')}
+ box.innerHTML=h;log('导入结果已显示在导入区');
+ box.scrollIntoView({behavior:'smooth',block:'nearest'})}
 function showImportError(title,e){const box=document.getElementById('importResult');box.style.display='block';
- box.innerHTML='<b>导入结果：'+esc(title)+' 失败</b><br><span class="bad">'+esc(e.message)+'</span>';log('错误:'+e.message)}
+ box.innerHTML='<b>导入结果：'+esc(title)+' 失败</b><br><span class="bad">'+esc(e.message)+'</span>';log('错误:'+e.message);
+ box.scrollIntoView({behavior:'smooth',block:'nearest'})}
 async function refresh(){const s=await api('/api/stats');
  document.getElementById('stats').textContent=`源 ${s.sources}(启用${s.enabled}) · 片目 ${s.videos} · 对应关系 ${s.video_sources} · 分类 `+
  s.cats.map(c=>c.cat+':'+c.n).join(' ');
@@ -1569,9 +1624,16 @@ async function refresh(){const s=await api('/api/stats');
   <td>${r.avgLat>0?r.avgLat+'ms':'-'}</td>
   <td><button onclick="job('check',[${r.id}])">体检</button><button onclick="openCatPanel([${r.id}])">采集</button>
   <button onclick="delSrc(${r.id})">删除</button></td></tr>`).join('')}
-async function importUrl(){try{showImportResult('配置链接',await api('/api/import_config',{url:cfgUrl.value}));refresh();loadRegistry()}catch(e){showImportError('配置链接',e)}}
-async function importText(){try{showImportResult('粘贴导入',await api('/api/import_config',{text:cfgText.value}));refresh();loadRegistry()}catch(e){showImportError('粘贴导入',e)}}
-async function addManual(){try{log(JSON.stringify(await api('/api/sources',{name:mName.value,api:mApi.value,kind:mKind.value,ext:mExt.value})));refresh()}catch(e){log('错误:'+e.message)}}
+async function importUrl(){if(!cfgUrl.value.trim()){showImportError('配置链接',new Error('请先填写配置链接'));return}
+ const r=await runImport('配置链接',()=>api('/api/import_config',{url:cfgUrl.value.trim()}));
+ if(r){showImportResult('配置链接',r);await refresh().catch(()=>{});loadRegistry()}}
+async function importText(){if(!cfgText.value.trim()){showImportError('粘贴导入',new Error('请先粘贴配置内容'));return}
+ const r=await runImport('粘贴导入',()=>api('/api/import_config',{text:cfgText.value}));
+ if(r){showImportResult('粘贴导入',r);await refresh().catch(()=>{});loadRegistry()}}
+async function addManual(){if(!mApi.value.trim()){showImportError('手动加源',new Error('请填写 CMS 接口或 .py 蜘蛛地址'));return}
+ const r=await runImport('手动加源',()=>api('/api/sources',{name:mName.value,api:mApi.value.trim(),kind:mKind.value,ext:mExt.value}));
+ if(r){showImportResult('手动加源',{format:mKind.value==='py'?'py蜘蛛':'CMS源',added:r.added?1:0,duplicate_sources:r.added?0:1});
+  await refresh().catch(()=>{})}}
 async function toggleSrc(id,on){await api('/api/sources/toggle',{id,enabled:on?1:0});refresh()}
 async function delSrc(id){if(confirm('删除该源及其对应关系?')){await api('/api/sources/delete',{id});refresh()}}
 async function job(kind,ids){try{log(JSON.stringify(await api('/api/job',{kind,ids:ids||null,pages:+pages.value})));poll()}catch(e){log('错误:'+e.message)}}
@@ -1622,12 +1684,15 @@ async function poll(){if(polling)return;polling=true;
  while(true){const j=await api('/api/job');document.getElementById('log').textContent=j.log.join('\\n');
   if(!j.running)break;await new Promise(r=>setTimeout(r,1000))}
  polling=false;refresh();loadVideos(1)}
-async function importCfgFile(){const f=cfgFile.files[0];if(!f)return;const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));try{showImportResult(f.name,await api('/api/import_config',{file:btoa(bin),filename:f.name}));refresh();loadRegistry()}catch(e){showImportError(f.name,e)}}
+async function importCfgFile(){const f=cfgFile.files[0];
+ if(!f){showImportError('导入文件',new Error('请先选择要导入的配置文件'));return}
+ const r=await runImport(f.name,async()=>api('/api/import_config',{file:await fileB64(f),filename:f.name}));
+ if(r){showImportResult(f.name,r);await refresh().catch(()=>{});loadRegistry()}}
 async function loadRegistry(){const rows=await api('/api/registry');document.getElementById('registry').innerHTML=rows.length?'<h4>登记不采集/不支持的源（'+rows.length+'）</h4>'+rows.slice(0,50).map(r=>`<div><small>[${r.kind}/${r.status}] ${r.name} ${r.api} — ${r.reason}</small></div>`).join(''):''}
-async function importSnap(){const f=snapFile.files[0];if(!f)return;
- const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);
- for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));
- try{showImportResult(f.name,await api('/api/import_snapshot',{data:btoa(bin),filename:f.name}));refresh();loadVideos(1)}catch(e){showImportError(f.name,e)}}
+async function importSnap(){const f=snapFile.files[0];
+ if(!f){showImportError('导入快照',new Error('请先选择快照文件（.db.gz）'));return}
+ const r=await runImport(f.name,async()=>api('/api/import_snapshot',{data:await fileB64(f),filename:f.name}));
+ if(r){showImportResult(f.name,r);await refresh().catch(()=>{});loadVideos(1)}}
 async function loadVideos(p){if(p<1)p=1;page=p;
  const d=await api(`/api/videos?q=${encodeURIComponent(q.value)}&cat=${cat.value}&verify=${verifySel.value}&page=${p}`);
  vinfo.textContent=`共 ${d.total} 部，第 ${p} 页`;
@@ -1665,12 +1730,14 @@ async function loadDelLog(){const rows=await api('/api/delete_log');
  delLog.innerHTML=rows.length?rows.slice(0,30).map(r=>`<div><small>${new Date(r.ts).toLocaleString()} [${r.method}] ${r.sourceName} — ${r.reason}</small></div>`).join(''):'无'}
 async function fileB64(f){const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);
  for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));return btoa(bin)}
-async function uploadPyFiles(list){const files=[];for(const f of list)files.push({filename:f.name,data:await fileB64(f)});
- if(!files.length){log('未选择 py 文件');return}
- try{const r=await api('/api/upload_py',{files});
-  showImportResult('py文件上传',{format:'py蜘蛛文件',added:r.results.filter(x=>x.ok&&x.added).length,
+async function uploadPyFiles(list){const arr=[...list];
+ if(!arr.length){showImportError('py文件上传',new Error('请先选择 .py 文件（可多选）'));return}
+ const r=await runImport('py文件上传',async()=>{const files=[];
+  for(const f of arr)files.push({filename:f.name,data:await fileB64(f)});
+  return api('/api/upload_py',{files})});
+ if(r){showImportResult('py文件上传',{format:'py蜘蛛文件',added:r.results.filter(x=>x.ok&&x.added).length,
    duplicate_sources:r.results.filter(x=>x.ok&&!x.added).length,registered:r.fail_count,results:r.results});
-  refresh()}catch(e){showImportError('py文件上传',e)}}
+  await refresh().catch(()=>{})}}
 async function uploadPy(){uploadPyFiles(pyFiles.files)}
 pyDrop.ondragover=e=>{e.preventDefault();pyDrop.style.borderColor='#2f6fd0'};
 pyDrop.ondragleave=()=>pyDrop.style.borderColor='#555';
@@ -1850,21 +1917,37 @@ def make_handler(app):
                 p = urllib.parse.urlparse(self.path).path
                 body = self.read_json()
                 if p == "/api/import_config":
-                    if body.get("url"):
-                        text, _ = fetch_text(body["url"].strip())
+                    deadline = time.time() + 55
+                    if (body.get("url") or "").strip():
                         origin = body["url"].strip()
+                        try:
+                            text, _ = fetch_text(origin, timeout=20)
+                        except Exception as e:
+                            raise ValueError(f"配置链接拉取失败：{type(e).__name__}: {e}")
                     elif body.get("file"):
-                        text = base64.b64decode(body["file"]).decode("utf-8", "replace")
+                        try:
+                            text = base64.b64decode(body["file"]).decode("utf-8", "replace")
+                        except Exception as e:
+                            raise ValueError(f"导入文件解码失败：{e}")
                         origin = body.get("filename") or "文件导入"
+                    elif (body.get("text") or "").strip():
+                        text, origin = body["text"], "粘贴导入"
                     else:
-                        text, origin = body.get("text") or "", "粘贴导入"
+                        raise ValueError("导入内容为空：请填写链接、粘贴内容或选择文件")
+                    if not text.strip():
+                        raise ValueError("导入内容为空（链接返回了空内容或文件为空）")
                     parsed = parse_any_format(text, origin)
                     report = import_parsed(app.db, parsed)
-                    # 多仓 urls 展开一层
+                    # 多仓 urls 展开一层，整体 55 秒截止，超时逐仓点名不挂死
                     wh_reports = []
                     for wh in parsed.get("warehouses") or []:
+                        remain = deadline - time.time()
+                        if remain < 3:
+                            wh_reports.append({"warehouse": wh["name"] or wh["url"],
+                                               "error": "导入总时长超限（55秒），该仓未拉取，请单独导入该仓链接"})
+                            continue
                         try:
-                            wh_text, _ = fetch_text(wh["url"])
+                            wh_text, _ = fetch_text(wh["url"], timeout=min(15, remain))
                             wh_parsed = parse_any_format(wh_text, wh["url"])
                             wh_reports.append({"warehouse": wh["name"] or wh["url"],
                                                **import_parsed(app.db, wh_parsed)})
@@ -1873,6 +1956,16 @@ def make_handler(app):
                                                "error": f"{type(e).__name__}: {e}"})
                     if wh_reports:
                         report["warehouses"] = wh_reports
+                    total_added = report["added"] + sum(w.get("added", 0) for w in wh_reports)
+                    total_reg = report["registered"] + sum(w.get("registered", 0) for w in wh_reports)
+                    total_dup = report["duplicate_sources"] + sum(
+                        w.get("duplicate_sources", 0) for w in wh_reports)
+                    if not total_added and not total_reg and not total_dup and not wh_reports:
+                        raise ValueError("未识别出可导入的源：内容格式不支持或源列表为空"
+                                         f"（识别格式 {report['format']}）")
+                    if wh_reports and not total_added and not total_reg and not total_dup:
+                        errs = "；".join(w.get("error", "") for w in wh_reports if w.get("error"))
+                        raise ValueError("多仓导入全部失败：" + (errs or "各仓均无可导入源"))
                     self.send_json(report)
                 elif p == "/api/sources":
                     api = (body.get("api") or "").strip()
@@ -1912,7 +2005,9 @@ def make_handler(app):
                         raise ValueError("重置清空需输入 RESET 确认")
                     self.send_json(reset_all(app.db, app.data_dir))
                 elif p == "/api/upload_py":
-                    self.send_json(upload_py_files(app.db, app.data_dir, body.get("files") or []))
+                    if not body.get("files"):
+                        raise ValueError("未选择 py 文件")
+                    self.send_json(upload_py_files(app.db, app.data_dir, body["files"]))
                 elif p == "/api/collect_categories":
                     self.send_json(list_collect_categories(app.db, app.data_dir,
                                                            ids=body.get("ids") or None))
@@ -1927,7 +2022,12 @@ def make_handler(app):
                     app.job.cancel.set()
                     self.send_json({"ok": True})
                 elif p == "/api/import_snapshot":
-                    data = base64.b64decode(body.get("data") or "")
+                    if not body.get("data"):
+                        raise ValueError("未选择快照文件")
+                    try:
+                        data = base64.b64decode(body["data"])
+                    except Exception as e:
+                        raise ValueError(f"快照文件解码失败：{e}")
                     self.send_json(import_snapshot(app.db, data, body.get("filename") or ""))
                 else:
                     self.send_json({"error": "not found"}, 404)
