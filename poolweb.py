@@ -13,7 +13,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 VERSION = "1.0.0-rebuild4"
 SNAPSHOT_FILENAME = "fnstream_source_pool.db.gz"
-LEGACY_SNAPSHOT_FILENAME = "ainibox_source_pool.db.gz"
 MAX_SPIDER_BYTES = 2 * 1024 * 1024
 MAX_CONFIG_BYTES = 10 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024
@@ -1071,7 +1070,7 @@ def import_snapshot(db, gz_bytes, filename=""):
         src.close()
         after = db.stats()
         base_name = os.path.basename(str(filename or ""))
-        legacy = base_name == LEGACY_SNAPSHOT_FILENAME
+        legacy = bool(base_name) and base_name != SNAPSHOT_FILENAME and base_name.endswith("_source_pool.db.gz")
         return {"format": "源池快照", "filename": base_name or SNAPSHOT_FILENAME,
                 "legacy_name": legacy,
                 "name_note": ("旧名快照已兼容导入，新导出名为 " + SNAPSHOT_FILENAME) if legacy else "",
@@ -1420,11 +1419,10 @@ def reset_all(db, data_dir):
         db.con.commit()
     for sub in ("uploads", "spiders"):
         shutil.rmtree(os.path.join(data_dir, sub), ignore_errors=True)
-    for gz_name in (SNAPSHOT_FILENAME, LEGACY_SNAPSHOT_FILENAME):
-        gz = os.path.join(data_dir, gz_name)
-        if os.path.isfile(gz):
-            try: os.remove(gz)
-            except OSError: pass
+    import glob as _glob
+    for gz in _glob.glob(os.path.join(data_dir, "*_source_pool.db.gz")):
+        try: os.remove(gz)
+        except OSError: pass
     return {"reset": True, "cleared": counts, "settings": get_settings(db)}
 
 def upload_py_files(db, data_dir, files):
