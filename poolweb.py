@@ -11,7 +11,9 @@ import urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0-rebuild3"
+VERSION = "1.0.0-rebuild4"
+SNAPSHOT_FILENAME = "fnstream_source_pool.db.gz"
+LEGACY_SNAPSHOT_FILENAME = "ainibox_source_pool.db.gz"
 MAX_SPIDER_BYTES = 2 * 1024 * 1024
 MAX_CONFIG_BYTES = 10 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024
@@ -981,7 +983,7 @@ def delete_fake_4k(db, preview=False):
 def export_snapshot(db, out_gz_path):
     tmp = tempfile.mkdtemp(prefix="poolweb-export-")
     try:
-        snap = os.path.join(tmp, "ainibox_source_pool.db")
+        snap = os.path.join(tmp, "fnstream_source_pool.db")
         with db.lock:
             dest = sqlite3.connect(snap)
             db.con.backup(dest)
@@ -1016,7 +1018,7 @@ def export_snapshot(db, out_gz_path):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-def import_snapshot(db, gz_bytes):
+def import_snapshot(db, gz_bytes, filename=""):
     if len(gz_bytes) > MAX_SNAPSHOT_BYTES:
         raise ValueError("快照过大")
     raw = gzip.decompress(gz_bytes) if gz_bytes[:2] == b"\x1f\x8b" else gz_bytes
@@ -1032,12 +1034,17 @@ def import_snapshot(db, gz_bytes):
         tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"sources", "videos", "video_sources"} <= tables:
             raise ValueError("快照缺少 sources/videos/video_sources 表")
+        snap_counts = {t: src.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                       for t in ("sources", "videos", "video_sources")}
+        before = db.stats()
         # 源按 api+name 合并，片库按 vid 合并，关系按新源 id 重映射
         id_map = {}
+        sources_added = 0
         for r in src.execute("SELECT * FROM sources"):
             d = dict(r)
-            sid, _ = db.add_source(d.get("name") or "", d.get("api") or "", d.get("kind") or "py",
+            sid, added = db.add_source(d.get("name") or "", d.get("api") or "", d.get("kind") or "py",
                                    d.get("ext") or "", d.get("origin") or "", d.get("playerUrl") or "")
+            sources_added += 1 if added else 0
             id_map[d["id"]] = sid
             db.exec("UPDATE sources SET health=?,enabled=? WHERE id=?",
                     (d.get("health") or 0, d.get("enabled", 1), sid))
@@ -1062,7 +1069,21 @@ def import_snapshot(db, gz_bytes):
                          d.get("pic") or "", d.get("remarks") or "", d.get("lastSeen") or now))
                 n += 1
         src.close()
-        return {"sources": len(id_map), "video_sources_added": n}
+        after = db.stats()
+        base_name = os.path.basename(str(filename or ""))
+        legacy = base_name == LEGACY_SNAPSHOT_FILENAME
+        return {"format": "源池快照", "filename": base_name or SNAPSHOT_FILENAME,
+                "legacy_name": legacy,
+                "name_note": ("旧名快照已兼容导入，新导出名为 " + SNAPSHOT_FILENAME) if legacy else "",
+                "sources": snap_counts["sources"], "sources_added": sources_added,
+                "duplicate_sources": snap_counts["sources"] - sources_added,
+                "videos": snap_counts["videos"],
+                "videos_added": after["videos"] - before["videos"],
+                "video_sources": snap_counts["video_sources"],
+                "video_sources_added": n,
+                "video_sources_skipped": snap_counts["video_sources"] - n,
+                "library_before": {k: before[k] for k in ("sources", "videos", "video_sources")},
+                "library_after": {k: after[k] for k in ("sources", "videos", "video_sources")}}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1233,6 +1254,7 @@ def parse_any_format(text, origin=""):
     return result
 
 def import_parsed(db, parsed):
+    before = db.stats()
     added = 0
     for src in parsed["sources"]:
         if db.add_source(src["name"], src["api"], src["kind"], src["ext"], src["origin"], src["playerUrl"])[1]:
@@ -1244,10 +1266,18 @@ def import_parsed(db, parsed):
         if not exist:
             db.exec("INSERT INTO import_registry(name,api,kind,status,reason,origin,createdAt) VALUES(?,?,?,?,?,?,?)",
                     (r["name"], r["api"], r["kind"], r["status"], r["reason"], r["origin"], now))
+    after = db.stats()
+    reasons = {}
+    for r in parsed["registry"]:
+        reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
     return {"format": parsed["format"], "counts": parsed.get("counts") or {},
             "added": added, "sources": len(parsed["sources"]),
-            "registered": len(parsed["registry"]),
-            "registry": parsed["registry"][:50]}
+            "duplicate_sources": len(parsed["sources"]) - added,
+            "registered": len(parsed["registry"]), "registry_reasons": reasons,
+            "registry": parsed["registry"][:50],
+            "library_before": {k: before[k] for k in ("sources", "videos", "video_sources")},
+            "library_after": {k: after[k] for k in ("sources", "videos", "video_sources")},
+            "videos_delta": after["videos"] - before["videos"]}
 
 # ---------------- 1.0.0-rebuild 新增：自动删不合格/选中删除/清理重置/多 py 上传 ----------------
 SETTINGS_DEFAULTS = {"auto_delete": "1", "health_threshold": "30", "consec_threshold": "3"}
@@ -1390,10 +1420,11 @@ def reset_all(db, data_dir):
         db.con.commit()
     for sub in ("uploads", "spiders"):
         shutil.rmtree(os.path.join(data_dir, sub), ignore_errors=True)
-    gz = os.path.join(data_dir, "ainibox_source_pool.db.gz")
-    if os.path.isfile(gz):
-        try: os.remove(gz)
-        except OSError: pass
+    for gz_name in (SNAPSHOT_FILENAME, LEGACY_SNAPSHOT_FILENAME):
+        gz = os.path.join(data_dir, gz_name)
+        if os.path.isfile(gz):
+            try: os.remove(gz)
+            except OSError: pass
     return {"reset": True, "cleared": counts, "settings": get_settings(db)}
 
 def upload_py_files(db, data_dir, files):
@@ -1454,6 +1485,7 @@ img.poster{width:54px;height:76px;object-fit:cover;border-radius:4px;background:
 <hr>上传 py 蜘蛛（可多选/拖拽）：<input type="file" id="pyFiles" accept=".py" multiple>
 <button onclick="uploadPy()">上传登记</button>
 <div id="pyDrop" style="border:1px dashed #555;border-radius:8px;padding:12px;margin:6px 0">把多个 .py 文件拖到这里上传</div>
+<div id="importResult" style="display:none;border:1px solid #2f6fd0;border-radius:8px;padding:10px;margin:8px 0"></div>
 <div id="registry"></div></div>
 <div class="card"><h3>源列表</h3>
 每分类采集页数 <input id="pages" type="number" value="3" min="1" max="100" style="width:60px">
@@ -1471,7 +1503,7 @@ img.poster{width:54px;height:76px;object-fit:cover;border-radius:4px;background:
 <button onclick="startCollectSelected()" style="background:#1e7a34">开始采集选中分类</button>
 <button onclick="document.getElementById('catPanel').style.display='none'">关闭</button>
 <div id="catGroups"></div><div id="catFailed"></div></div>
-<a href="/api/export"><button>导出 ainibox_source_pool.db.gz</button></a>
+<a href="/api/export"><button>导出 fnstream_source_pool.db.gz</button></a>
 <hr><label><input type="checkbox" id="autoDel"> 体检不合格自动删除源</label>
 健康分低于 <input id="healthThr" type="number" min="0" max="100" style="width:60px">
 且连续不合格 <input id="consecThr" type="number" min="1" max="20" style="width:50px"> 次才删（合格清零，未体检不删）
@@ -1509,6 +1541,26 @@ async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET'
  headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
  const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);return d}
 function log(m){document.getElementById('log').textContent+=m+'\\n'}
+function showImportResult(title,r){
+ const box=document.getElementById('importResult');box.style.display='block';
+ const rows=[r];(r.warehouses||[]).forEach(w=>{if(!w.error)rows.push(w)});
+ const sum=k=>rows.reduce((a,x)=>a+(x[k]||0),0);
+ const reasons={};rows.forEach(x=>{Object.entries(x.registry_reasons||{}).forEach(([k,v])=>reasons[k]=(reasons[k]||0)+v)});
+ let h='<b>导入结果：'+esc(title)+'</b><br>';
+ if(r.format)h+='识别格式：'+esc(r.format)+'<br>';
+ if(r.filename)h+='文件：'+esc(r.filename)+(r.name_note?'（'+esc(r.name_note)+'）':'')+'<br>';
+ if(r.videos!==undefined&&r.video_sources!==undefined)
+  h+='快照含源 '+r.sources+' 个、片目 '+r.videos+' 部、对应关系 '+r.video_sources+' 条<br>';
+ h+='新增源 '+(sum('added')+(r.sources_added||0))+' 个，重复跳过 '+sum('duplicate_sources')+' 个，登记不支持 '+sum('registered')+' 个<br>';
+ if(Object.keys(reasons).length)h+='登记原因：'+Object.entries(reasons).map(([k,v])=>esc(k)+' ×'+v).join('；')+'<br>';
+ if(r.videos_added!==undefined)h+='片目新增 '+r.videos_added+' 部，对应关系新增 '+r.video_sources_added+' 条、跳过 '+r.video_sources_skipped+' 条<br>';
+ const after=r.library_after,before=r.library_before;
+ if(after)h+='片库变化：源 '+(before?before.sources:'?')+'→'+after.sources+'，片目 '+(before?before.videos:'?')+'→'+after.videos+'，对应关系 '+(before?before.video_sources:'?')+'→'+after.video_sources+'<br>';
+ (r.warehouses||[]).forEach(w=>{h+='多仓「'+esc(w.warehouse)+'」：'+(w.error?('失败 '+esc(w.error)):('新增源 '+(w.added||0)+' 个，登记 '+(w.registered||0)+' 个'))+'<br>'});
+ if(r.results)h+=r.results.map(x=>esc(x.filename)+'：'+(x.ok?('成功'+(x.added?'（新增源）':'（重复）')):('失败 '+esc(x.error)))).join('<br>');
+ box.innerHTML=h;log('导入结果已显示在导入区')}
+function showImportError(title,e){const box=document.getElementById('importResult');box.style.display='block';
+ box.innerHTML='<b>导入结果：'+esc(title)+' 失败</b><br><span class="bad">'+esc(e.message)+'</span>';log('错误:'+e.message)}
 async function refresh(){const s=await api('/api/stats');
  document.getElementById('stats').textContent=`源 ${s.sources}(启用${s.enabled}) · 片目 ${s.videos} · 对应关系 ${s.video_sources} · 分类 `+
  s.cats.map(c=>c.cat+':'+c.n).join(' ');
@@ -1519,8 +1571,8 @@ async function refresh(){const s=await api('/api/stats');
   <td>${r.avgLat>0?r.avgLat+'ms':'-'}</td>
   <td><button onclick="job('check',[${r.id}])">体检</button><button onclick="openCatPanel([${r.id}])">采集</button>
   <button onclick="delSrc(${r.id})">删除</button></td></tr>`).join('')}
-async function importUrl(){try{log(JSON.stringify(await api('/api/import_config',{url:cfgUrl.value})));refresh()}catch(e){log('错误:'+e.message)}}
-async function importText(){try{log(JSON.stringify(await api('/api/import_config',{text:cfgText.value})));refresh()}catch(e){log('错误:'+e.message)}}
+async function importUrl(){try{showImportResult('配置链接',await api('/api/import_config',{url:cfgUrl.value}));refresh();loadRegistry()}catch(e){showImportError('配置链接',e)}}
+async function importText(){try{showImportResult('粘贴导入',await api('/api/import_config',{text:cfgText.value}));refresh();loadRegistry()}catch(e){showImportError('粘贴导入',e)}}
 async function addManual(){try{log(JSON.stringify(await api('/api/sources',{name:mName.value,api:mApi.value,kind:mKind.value,ext:mExt.value})));refresh()}catch(e){log('错误:'+e.message)}}
 async function toggleSrc(id,on){await api('/api/sources/toggle',{id,enabled:on?1:0});refresh()}
 async function delSrc(id){if(confirm('删除该源及其对应关系?')){await api('/api/sources/delete',{id});refresh()}}
@@ -1572,12 +1624,12 @@ async function poll(){if(polling)return;polling=true;
  while(true){const j=await api('/api/job');document.getElementById('log').textContent=j.log.join('\\n');
   if(!j.running)break;await new Promise(r=>setTimeout(r,1000))}
  polling=false;refresh();loadVideos(1)}
-async function importCfgFile(){const f=cfgFile.files[0];if(!f)return;const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));try{log(JSON.stringify(await api('/api/import_config',{file:btoa(bin),filename:f.name})));refresh()}catch(e){log('错误:'+e.message)}}
+async function importCfgFile(){const f=cfgFile.files[0];if(!f)return;const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));try{showImportResult(f.name,await api('/api/import_config',{file:btoa(bin),filename:f.name}));refresh();loadRegistry()}catch(e){showImportError(f.name,e)}}
 async function loadRegistry(){const rows=await api('/api/registry');document.getElementById('registry').innerHTML=rows.length?'<h4>登记不采集/不支持的源（'+rows.length+'）</h4>'+rows.slice(0,50).map(r=>`<div><small>[${r.kind}/${r.status}] ${r.name} ${r.api} — ${r.reason}</small></div>`).join(''):''}
 async function importSnap(){const f=snapFile.files[0];if(!f)return;
  const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);
  for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));
- try{log(JSON.stringify(await api('/api/import_snapshot',{data:btoa(bin)})));refresh()}catch(e){log('错误:'+e.message)}}
+ try{showImportResult(f.name,await api('/api/import_snapshot',{data:btoa(bin),filename:f.name}));refresh();loadVideos(1)}catch(e){showImportError(f.name,e)}}
 async function loadVideos(p){if(p<1)p=1;page=p;
  const d=await api(`/api/videos?q=${encodeURIComponent(q.value)}&cat=${cat.value}&verify=${verifySel.value}&page=${p}`);
  vinfo.textContent=`共 ${d.total} 部，第 ${p} 页`;
@@ -1618,8 +1670,9 @@ async function fileB64(f){const buf=await f.arrayBuffer();let bin='';const bytes
 async function uploadPyFiles(list){const files=[];for(const f of list)files.push({filename:f.name,data:await fileB64(f)});
  if(!files.length){log('未选择 py 文件');return}
  try{const r=await api('/api/upload_py',{files});
-  r.results.forEach(x=>log(x.ok?('py上传成功 '+x.filename+' → '+x.saved_as):('py上传失败 '+x.filename+': '+x.error)));
-  refresh()}catch(e){log('错误:'+e.message)}}
+  showImportResult('py文件上传',{format:'py蜘蛛文件',added:r.results.filter(x=>x.ok&&x.added).length,
+   duplicate_sources:r.results.filter(x=>x.ok&&!x.added).length,registered:r.fail_count,results:r.results});
+  refresh()}catch(e){showImportError('py文件上传',e)}}
 async function uploadPy(){uploadPyFiles(pyFiles.files)}
 pyDrop.ondragover=e=>{e.preventDefault();pyDrop.style.borderColor='#2f6fd0'};
 pyDrop.ondragleave=()=>pyDrop.style.borderColor='#555';
@@ -1781,13 +1834,13 @@ def make_handler(app):
                         args + [size, (page - 1) * size])
                     self.send_json({"total": total, "page": page, "items": items})
                 elif p.path == "/api/export":
-                    tmp = os.path.join(app.data_dir, "ainibox_source_pool.db.gz")
+                    tmp = os.path.join(app.data_dir, SNAPSHOT_FILENAME)
                     counts = export_snapshot(app.db, tmp)
                     with open(tmp, "rb") as f:
                         body = f.read()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/gzip")
-                    self.send_header("Content-Disposition", 'attachment; filename="ainibox_source_pool.db.gz"')
+                    self.send_header("Content-Disposition", 'attachment; filename="' + SNAPSHOT_FILENAME + '"')
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers(); self.wfile.write(body)
                 else:
@@ -1877,7 +1930,7 @@ def make_handler(app):
                     self.send_json({"ok": True})
                 elif p == "/api/import_snapshot":
                     data = base64.b64decode(body.get("data") or "")
-                    self.send_json(import_snapshot(app.db, data))
+                    self.send_json(import_snapshot(app.db, data, body.get("filename") or ""))
                 else:
                     self.send_json({"error": "not found"}, 404)
             except Exception as e:

@@ -613,3 +613,43 @@ class Test4K(unittest.TestCase):
             self.assertEqual(p["fake_entries"], 1)
         finally:
             srv.shutdown()
+
+
+class TestSnapshotRenameImportResult(unittest.TestCase):
+    """rebuild4：导出改名 fnstream + 导入结果面板数据。"""
+    def test_export_name_and_import_result(self):
+        tmp = tempfile.mkdtemp()
+        db = pw.PoolDB(os.path.join(tmp, "p.db"))
+        sid, _ = db.add_source("源A", "https://x/api.php/provide/vod/", "cms")
+        db.upsert_video(sid, {"title": "测试片", "year": "2024", "srcVodId": "1"})
+        self.assertEqual(pw.SNAPSHOT_FILENAME, "fnstream_source_pool.db.gz")
+        self.assertIn("导出 fnstream_source_pool.db.gz", pw.INDEX_HTML)
+        self.assertNotIn("导出 ainibox_source_pool.db.gz", pw.INDEX_HTML)
+        self.assertIn('id="importResult"', pw.INDEX_HTML)
+        self.assertIn("showImportResult", pw.INDEX_HTML)
+        out = os.path.join(tmp, pw.SNAPSHOT_FILENAME)
+        pw.export_snapshot(db, out)
+        # 旧名文件仍可导入，结果含计数/文件名/旧名提示/片库变化
+        db2 = pw.PoolDB(os.path.join(tmp, "p2.db"))
+        res = pw.import_snapshot(db2, open(out, "rb").read(), "ainibox_source_pool.db.gz")
+        self.assertTrue(res["legacy_name"])
+        self.assertIn("fnstream_source_pool.db.gz", res["name_note"])
+        self.assertEqual((res["sources"], res["videos"], res["video_sources"]), (1, 1, 1))
+        self.assertEqual((res["sources_added"], res["videos_added"],
+                          res["video_sources_added"]), (1, 1, 1))
+        self.assertEqual(res["library_before"]["videos"], 0)
+        self.assertEqual(res["library_after"]["videos"], 1)
+        # 重复导入：重复跳过计数
+        res2 = pw.import_snapshot(db2, open(out, "rb").read(), pw.SNAPSHOT_FILENAME)
+        self.assertFalse(res2["legacy_name"])
+        self.assertEqual((res2["sources_added"], res2["duplicate_sources"],
+                          res2["videos_added"]), (0, 1, 0))
+        # 配置导入结果：新增/重复/登记原因/片库变化
+        cfg = json.dumps({"sites": [{"name": "源A", "api": "https://x/api.php/provide/vod/"},
+                                    {"name": "源B", "api": "https://y/b.py"},
+                                    {"name": "J", "api": "csp_X"}]})
+        rep = pw.import_parsed(db2, pw.parse_any_format(cfg, "t"))
+        self.assertEqual(rep["format"], "TVBox配置")
+        self.assertEqual((rep["added"], rep["duplicate_sources"], rep["registered"]), (1, 1, 1))
+        self.assertTrue(any("JAR" in k for k in rep["registry_reasons"]))
+        self.assertEqual(rep["library_after"]["sources"], rep["library_before"]["sources"] + 1)
