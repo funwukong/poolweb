@@ -11,7 +11,7 @@ import urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0-rebuild5"
+VERSION = "1.0.0-rebuild6"
 SNAPSHOT_FILENAME = "fnstream_source_pool.db.gz"
 MAX_SPIDER_BYTES = 2 * 1024 * 1024
 MAX_CONFIG_BYTES = 10 * 1024 * 1024
@@ -144,6 +144,30 @@ def fetch_text(url, timeout=20, max_bytes=MAX_CONFIG_BYTES):
         except Exception:
             continue
     return data.decode("utf-8", "replace"), code
+
+GITHUB_MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/", "https://mirror.ghproxy.com/")
+def fetch_config_text(url, fetcher=None):
+    """导入配置拉取：直连优先；GitHub raw/github 链接直连失败或超时时自动走
+    常用镜像兜底（国内 raw.githubusercontent 常拉不到，看起来像导入没动静）。
+    返回 (text, 说明)；全部失败抛 ValueError 并逐路点名。"""
+    fetcher = fetcher or fetch_text
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    is_github = host in ("raw.githubusercontent.com", "github.com")
+    attempts = [(url, "直连", 12 if is_github else 20)]
+    if is_github:
+        attempts += [(m + url, "镜像 " + urllib.parse.urlparse(m).hostname, 10)
+                     for m in GITHUB_MIRRORS]
+    errs = []
+    for u, label, timeout in attempts:
+        try:
+            text, _ = fetcher(u, timeout=timeout)
+            if text and text.strip():
+                return text, ("" if label == "直连" else f"直连失败，已通过{label}拉取")
+            errs.append(f"{label}返回空内容")
+        except Exception as e:
+            errs.append(f"{label}失败（{type(e).__name__}: {e}）")
+    raise ValueError("配置链接拉取失败：" + "；".join(errs) +
+                     "。可改用粘贴导入或下载文件后导入文件")
 
 # ---------------- 数据库 ----------------
 class PoolDB:
@@ -281,7 +305,7 @@ def parse_tvbox_config(text, origin=""):
             "name": str(s.get("name") or s.get("key") or api),
             "api": api, "kind": guess_kind(api, s.get("type")),
             "ext": ext, "origin": origin,
-            "playerUrl": str(s.get("playerUrl") or ""),
+            "playerUrl": str(s.get("playerUrl") or s.get("playUrl") or s.get("play_url") or ""),
         })
     return out
 
@@ -1216,7 +1240,7 @@ def parse_any_format(text, origin=""):
                 if not isinstance(ext, str):
                     ext = json.dumps(ext, ensure_ascii=False)
                 kind = guess_kind(api, site.get("type"))
-                result["sources"].append(_src(name, api, kind, ext, origin, str(site.get("playerUrl") or "")))
+                result["sources"].append(_src(name, api, kind, ext, origin, str(site.get("playerUrl") or site.get("playUrl") or site.get("play_url") or "")))
             for live in data.get("lives") or []:
                 if isinstance(live, dict):
                     result["registry"].append(_reg(str(live.get("name") or "直播"), str(live.get("url") or ""),
@@ -1599,6 +1623,8 @@ function showImportResult(title,r){
  const reasons={};rows.forEach(x=>{Object.entries(x.registry_reasons||{}).forEach(([k,v])=>reasons[k]=(reasons[k]||0)+v)});
  let h='<b>导入结果：'+esc(title)+'</b><br>';
  if(r.format)h+='识别格式：'+esc(r.format)+'<br>';
+ if(r.fetch_note)h+=esc(r.fetch_note)+'<br>';
+ if(r.note)h+='<b>'+esc(r.note)+'</b><br>';
  if(r.filename)h+='文件：'+esc(r.filename)+(r.name_note?'（'+esc(r.name_note)+'）':'')+'<br>';
  if(r.videos!==undefined&&r.video_sources!==undefined)
   h+='快照含源 '+r.sources+' 个、片目 '+r.videos+' 部、对应关系 '+r.video_sources+' 条<br>';
@@ -1920,10 +1946,7 @@ def make_handler(app):
                     deadline = time.time() + 55
                     if (body.get("url") or "").strip():
                         origin = body["url"].strip()
-                        try:
-                            text, _ = fetch_text(origin, timeout=20)
-                        except Exception as e:
-                            raise ValueError(f"配置链接拉取失败：{type(e).__name__}: {e}")
+                        text, fetch_note = fetch_config_text(origin)
                     elif body.get("file"):
                         try:
                             text = base64.b64decode(body["file"]).decode("utf-8", "replace")
@@ -1938,6 +1961,10 @@ def make_handler(app):
                         raise ValueError("导入内容为空（链接返回了空内容或文件为空）")
                     parsed = parse_any_format(text, origin)
                     report = import_parsed(app.db, parsed)
+                    if 'fetch_note' in locals() and fetch_note:
+                        report["fetch_note"] = fetch_note
+                    if not report["added"] and report["duplicate_sources"]:
+                        report["note"] = "全部为已导入过的重复源，未新增（源已在列表中）"
                     # 多仓 urls 展开一层，整体 55 秒截止，超时逐仓点名不挂死
                     wh_reports = []
                     for wh in parsed.get("warehouses") or []:
@@ -1947,7 +1974,7 @@ def make_handler(app):
                                                "error": "导入总时长超限（55秒），该仓未拉取，请单独导入该仓链接"})
                             continue
                         try:
-                            wh_text, _ = fetch_text(wh["url"], timeout=min(15, remain))
+                            wh_text, _note = fetch_config_text(wh["url"])
                             wh_parsed = parse_any_format(wh_text, wh["url"])
                             wh_reports.append({"warehouse": wh["name"] or wh["url"],
                                                **import_parsed(app.db, wh_parsed)})
