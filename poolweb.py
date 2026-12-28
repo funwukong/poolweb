@@ -11,8 +11,7 @@ import urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0-rebuild6"
-SNAPSHOT_FILENAME = "fnstream_source_pool.db.gz"
+VERSION = "1.0.0-rebuild2"
 MAX_SPIDER_BYTES = 2 * 1024 * 1024
 MAX_CONFIG_BYTES = 10 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024
@@ -98,25 +97,6 @@ CAT_NAMES = {"dj": "短剧", "ds": "剧集", "dm": "动漫", "zy": "综艺", "dy
              "se": "少儿", "jl": "纪录片", "ts": "听书", "other": "其他"}
 CAT_ORDER = ["dj", "ds", "dm", "zy", "dy", "se", "jl", "ts", "other"]
 
-# ---------------- 4K 采集：分类预设与疑似过滤 ----------------
-_4K_CAT_KWS = ("4k", "2160", "蓝光", "超清", "uhd")
-_4K_ITEM_KWS = ("4k", "2160", "uhd", "蓝光", "杜比")
-
-def _norm_kw_text(s):
-    return re.sub(r"[\s\-_·•]+", "",
-                  unicodedata.normalize("NFKC", str(s or "")).translate(_TRAD).lower())
-
-def is_4k_category(name):
-    """原始分类名是否疑似 4K 分类（4K/2160/蓝光/超清/UHD）。"""
-    t = _norm_kw_text(name)
-    return any(kw in t for kw in _4K_CAT_KWS)
-
-def is_suspect_4k(item):
-    """条目标题/备注/typeName 是否含 4K/2160/UHD/蓝光/杜比。"""
-    t = _norm_kw_text(" ".join(str(item.get(k) or "")
-                               for k in ("title", "remarks", "typeName")))
-    return any(kw in t for kw in _4K_ITEM_KWS)
-
 # ---------------- 网络（SSRF 基础防护） ----------------
 def check_url_allowed(url):
     p = urllib.parse.urlparse(url)
@@ -145,57 +125,6 @@ def fetch_text(url, timeout=20, max_bytes=MAX_CONFIG_BYTES):
             continue
     return data.decode("utf-8", "replace"), code
 
-GITHUB_MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/", "https://mirror.ghproxy.com/")
-def _looks_importable(text, origin=""):
-    """校验拉回的内容形态是否可导入，防止镜像/网关的 HTML 错误页、
-    错误 JSON 被当配置接受（rebuild6 回归：直连慢被放弃后镜像错误页
-    抢先返回，解析 0 源，导入看起来不行）。"""
-    if not text or not text.strip():
-        return False
-    low = text.lstrip()[:200].lower()
-    if low.startswith(("<!doctype", "<html", "<head", "<body")):
-        return False
-    try:
-        parsed = parse_any_format(text, origin)
-    except Exception:
-        return False
-    if parsed.get("sources") or parsed.get("warehouses"):
-        return True
-    # 只有登记项的合法形态（纯 jar/lives 的 TVBox、m3u 直播）也接受；
-    # txt 兜底解析出的登记多为错误页碎片，不接受
-    return bool(parsed.get("registry")) and parsed.get("format") not in (
-        "unknown", "txt源列表", "单个源地址")
-
-def fetch_config_text(url, fetcher=None):
-    """导入配置拉取：直连优先且给足时间（rebuild2 口径 20 秒，这里 25 秒）；
-    GitHub 链接直连明确失败/超时/内容形态不对时才走镜像兜底，
-    每路返回都校验内容形态，错误页不接受、继续下一路；
-    镜像全失败后直连重试一次。返回 (text, 说明)；全失败逐路点名。"""
-    fetcher = fetcher or fetch_text
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
-    is_github = host in ("raw.githubusercontent.com", "github.com")
-    attempts = [(url, "直连", 25)]
-    if is_github:
-        attempts += [(m + url, "镜像 " + urllib.parse.urlparse(m).hostname, 10)
-                     for m in GITHUB_MIRRORS]
-        attempts.append((url, "直连重试", 25))
-    errs = []
-    for u, label, timeout in attempts:
-        try:
-            text, _ = fetcher(u, timeout=timeout)
-            if not text or not text.strip():
-                errs.append(f"{label}返回空内容")
-                continue
-            if not _looks_importable(text, url):
-                errs.append(f"{label}返回内容无法识别（疑似错误页，已跳过）")
-                continue
-            return text, ("" if label.startswith("直连")
-                          else f"直连失败，已通过{label}拉取")
-        except Exception as e:
-            errs.append(f"{label}失败（{type(e).__name__}: {e}）")
-    raise ValueError("配置链接拉取失败：" + "；".join(errs) +
-                     "。可改用粘贴导入或下载文件后导入文件")
-
 # ---------------- 数据库 ----------------
 class PoolDB:
     def __init__(self, path):
@@ -209,8 +138,6 @@ class PoolDB:
             self.con.execute("CREATE TABLE IF NOT EXISTS import_registry (id INTEGER PRIMARY KEY, name TEXT, api TEXT, kind TEXT, status TEXT, reason TEXT, origin TEXT, createdAt INTEGER)")
             self.con.execute("CREATE TABLE IF NOT EXISTS poolweb_settings (k TEXT PRIMARY KEY, v TEXT NOT NULL DEFAULT '')")
             self.con.execute("CREATE TABLE IF NOT EXISTS delete_log (id INTEGER PRIMARY KEY, ts INTEGER, method TEXT, reason TEXT, sourceName TEXT, sourceApi TEXT, exclusive INTEGER, shared INTEGER)")
-            # 4K 验真结果（工作表，导出快照时剔除）：按 video_sources 关系记录
-            self.con.execute("CREATE TABLE IF NOT EXISTS verify_results (id INTEGER PRIMARY KEY, videoSourceId INTEGER UNIQUE, vid TEXT, sourceId INTEGER, status TEXT, width INTEGER DEFAULT 0, height INTEGER DEFAULT 0, playUrl TEXT DEFAULT '', reason TEXT DEFAULT '', checkedAt INTEGER DEFAULT 0)")
             if not self.con.execute("SELECT 1 FROM android_metadata").fetchone():
                 self.con.execute("INSERT INTO android_metadata(locale) VALUES('en_US')")
             self.con.commit()
@@ -299,8 +226,6 @@ class PoolDB:
             "videos": self.one("SELECT COUNT(*) n FROM videos")["n"],
             "video_sources": self.one("SELECT COUNT(*) n FROM video_sources")["n"],
             "cats": self.q("SELECT cat,COUNT(*) n FROM videos GROUP BY cat ORDER BY n DESC"),
-            "verify": {r["status"]: r["n"] for r in self.q(
-                "SELECT status,COUNT(*) n FROM verify_results GROUP BY status")},
         }
 
 # ---------------- TVBox 配置导入 ----------------
@@ -332,7 +257,7 @@ def parse_tvbox_config(text, origin=""):
             "name": str(s.get("name") or s.get("key") or api),
             "api": api, "kind": guess_kind(api, s.get("type")),
             "ext": ext, "origin": origin,
-            "playerUrl": str(s.get("playerUrl") or s.get("playUrl") or s.get("play_url") or ""),
+            "playerUrl": str(s.get("playerUrl") or ""),
         })
     return out
 
@@ -461,30 +386,6 @@ try:
         classes = (home or {}).get("class") or []
         emit({"ok": True, "classes": [{"id": str(c.get("type_id")), "name": str(c.get("type_name") or "")}
                                       for c in classes if isinstance(c, dict)]})
-    elif mode == "detail":
-        det = call("detailContent", [arg.get("id")])
-        dl = (det or {}).get("list") or []
-        urls = []
-        if dl:
-            flags = str(dl[0].get("vod_play_from") or "").split("$$$")
-            groups = str(dl[0].get("vod_play_url") or "").split("$$$")
-            for gi, group in enumerate(groups):
-                flag = flags[gi] if gi < len(flags) else ""
-                eps = [e for e in group.split("#") if e]
-                if not eps:
-                    continue
-                first = eps[0]
-                pid = first.split("$", 1)[1] if "$" in first else first
-                url = pid
-                try:
-                    pr = call("playerContent", flag, pid, [])
-                    if pr and pr.get("url"):
-                        url = str(pr["url"])
-                except Exception:
-                    pass  # 解析失败就用详情里的原始地址
-                if url:
-                    urls.append(url)
-        emit({"ok": True, "urls": urls})
     elif mode == "collect":
         pages = int(arg.get("pages") or 3)
         selected = arg.get("selected")  # [{id,name,pages}]，None=全部
@@ -700,7 +601,6 @@ def list_collect_categories(db, data_dir, ids=None, timeout=30):
     groups = {cat: {"cat": cat, "name": CAT_NAMES[cat], "entries": [],
                     "_sources": set(), "_raw": {}} for cat in CAT_ORDER}
     failed = []
-    sources_without_4k = []
     for src in srcs:
         try:
             classes = fetch_source_classes(src, data_dir, timeout=timeout)
@@ -712,15 +612,11 @@ def list_collect_categories(db, data_dir, ids=None, timeout=30):
             failed.append({"id": src["id"], "name": src["name"], "kind": src["kind"],
                            "error": "未返回任何分类"})
             continue
-        if not any(is_4k_category(c["name"]) for c in classes):
-            sources_without_4k.append({"id": src["id"], "name": src["name"],
-                                       "kind": src["kind"]})
         for c in classes:
             g = groups[c["cat"]]
             g["entries"].append({"sourceId": src["id"], "sourceName": src["name"],
                                  "kind": src["kind"], "classId": c["id"],
-                                 "className": c["name"], "cat": c["cat"],
-                                 "is4k": is_4k_category(c["name"])})
+                                 "className": c["name"], "cat": c["cat"]})
             g["_sources"].add(src["id"])
             g["_raw"].setdefault(c["name"], set()).add(src["id"])
     out_groups = []
@@ -734,18 +630,13 @@ def list_collect_categories(db, data_dir, ids=None, timeout=30):
                     for n, s in sorted(g["_raw"].items(), key=lambda kv: -len(kv[1]))],
             "entries": g["entries"],
         })
-    fourk_entries = sum(1 for g in out_groups for e in g["entries"] if e["is4k"])
-    return {"groups": out_groups, "failed": failed, "sources": len(srcs),
-            "fourk_entries": fourk_entries,
-            "sources_without_4k": sources_without_4k}
+    return {"groups": out_groups, "failed": failed, "sources": len(srcs)}
 
 def collect_source(db, src, data_dir, pages=3, progress=None, cancel=None, timeout=30,
-                   selection=None, cat_stats=None, only_4k=False, collect_stats=None):
+                   selection=None, cat_stats=None):
     """selection=None 采全部；否则只采 selection=[{id,name,cat,pages}] 勾选分类。
-    cat_stats 可选 dict，按分类码累计入库条数。
-    only_4k=True 只留疑似4K条目（标题/备注/typeName 含关键词），跳过数记 collect_stats。
-    返回入库条数。"""
-    sid, added, skipped_4k = src["id"], 0, 0
+    cat_stats 可选 dict，按分类码累计入库条数。返回入库条数。"""
+    sid, added = src["id"], 0
     def report(msg):
         if progress:
             progress(f"{src['name']}: {msg}")
@@ -774,9 +665,6 @@ def collect_source(db, src, data_dir, pages=3, progress=None, cancel=None, timeo
                 for it in data["items"]:
                     if not it.get("typeName"):
                         it["typeName"] = c["name"]
-                    if only_4k and not is_suspect_4k(it):
-                        skipped_4k += 1
-                        continue
                     if db.upsert_video(sid, it):
                         added += 1; cat_added += 1
                 report(f"分类 {CAT_NAMES[c['cat']]}({c['name'] or '全部'}) 第{pg}页 "
@@ -794,7 +682,7 @@ def collect_source(db, src, data_dir, pages=3, progress=None, cancel=None, timeo
             arg["selected"] = [{"id": str(s.get("id") or ""), "name": s.get("name") or "",
                                 "pages": max(1, int(s.get("pages") or pages))} for s in selection]
         def on_line(obj):
-            nonlocal added, skipped_4k
+            nonlocal added
             if obj.get("type") == "item":
                 type_name = obj.get("typeName") or ""
                 cat = map_cat(type_name)
@@ -802,9 +690,6 @@ def collect_source(db, src, data_dir, pages=3, progress=None, cancel=None, timeo
                 if selected_cats is not None and obj.get("home") and cat not in selected_cats:
                     return
                 it = _vod_item(obj.get("item") or {}, type_name)
-                if only_4k and not is_suspect_4k(it):
-                    skipped_4k += 1
-                    return
                 if db.upsert_video(sid, it):
                     added += 1; bump(cat)
             elif obj.get("type") == "progress":
@@ -819,215 +704,8 @@ def collect_source(db, src, data_dir, pages=3, progress=None, cancel=None, timeo
         last = out[-1] if out else {}
         if last.get("ok") is False:
             raise RuntimeError(last.get("errMsg") or "蜘蛛采集失败")
-    if collect_stats is not None:
-        collect_stats["skipped_4k"] = collect_stats.get("skipped_4k", 0) + skipped_4k
-    report(f"完成，入库 {added} 条" + (f"，只留疑似4K过滤跳过 {skipped_4k} 条" if only_4k else ""))
+    report(f"完成，入库 {added} 条")
     return added
-
-# ---------------- 4K 分辨率验真 ----------------
-def parse_play_urls(play_url):
-    """CMS vod_play_url（线路$$$分隔、集#分隔、集名$地址）提取每条线路首集地址。"""
-    urls = []
-    for group in str(play_url or "").split("$$$"):
-        eps = [e for e in group.split("#") if e.strip()]
-        if not eps:
-            continue
-        first = eps[0].strip()
-        url = first.split("$", 1)[1] if "$" in first else first
-        if url.startswith(("http://", "https://")):
-            urls.append(url)
-    return urls
-
-def parse_m3u8_resolution(text):
-    """解析 m3u8 master playlist 的 RESOLUTION，返回最大 (宽,高)，无则 (0,0)。"""
-    best = (0, 0)
-    for m in re.finditer(r"RESOLUTION\s*=\s*(\d+)\s*x\s*(\d+)", text or "", re.I):
-        w, h = int(m.group(1)), int(m.group(2))
-        if w > best[0]:
-            best = (w, h)
-    return best
-
-def ffprobe_resolution(url, timeout=15):
-    """环境有 ffprobe 时探测分辨率；无 ffprobe 或失败返回 (0,0)。"""
-    exe = shutil.which("ffprobe")
-    if not exe:
-        return 0, 0
-    check_url_allowed(url)
-    try:
-        out = subprocess.run(
-            [exe, "-v", "error", "-protocol_whitelist", "http,https,tcp,tls,crypto",
-             "-select_streams", "v:0", "-show_entries", "stream=width,height",
-             "-of", "json", url],
-            capture_output=True, text=True, timeout=timeout)
-        streams = (json.loads(out.stdout or "{}").get("streams") or [])
-        if streams:
-            return int(streams[0].get("width") or 0), int(streams[0].get("height") or 0)
-    except Exception:
-        pass
-    return 0, 0
-
-def probe_url_resolution(url, timeout=10, use_ffprobe=True):
-    """先拉 m3u8 解析 RESOLUTION，解析不到再 ffprobe。返回 (宽,高)。"""
-    check_url_allowed(url)
-    try:
-        text, _ = fetch_text(url, timeout=timeout, max_bytes=1024 * 1024)
-        w, h = parse_m3u8_resolution(text)
-        if w:
-            return w, h
-        if "#EXTM3U" not in text and not use_ffprobe:
-            return 0, 0
-    except Exception:
-        pass
-    if use_ffprobe:
-        return ffprobe_resolution(url, timeout=max(5, timeout + 5))
-    return 0, 0
-
-def fetch_play_urls(db, rel, data_dir, timeout=30):
-    """回源取一条 video_sources 关系的播放地址列表（CMS detail / py 沙盒 detail）。"""
-    src = db.one("SELECT * FROM sources WHERE id=?", (rel["sourceId"],))
-    if not src or not rel.get("srcVodId"):
-        return []
-    if src["kind"] == "cms":
-        det, _ = cms_fetch(src["api"], {"ac": "detail", "ids": rel["srcVodId"]},
-                           timeout=timeout)
-        urls = []
-        for it in det["items"]:
-            urls += parse_play_urls(it.get("playUrl"))
-        return urls
-    path = download_spider(src["api"], data_dir, timeout=timeout)
-    out = run_spider(path, src.get("ext") or "", "detail",
-                     {"id": rel["srcVodId"]}, timeout=max(60, timeout * 2))
-    last = out[-1] if out else {}
-    if not last.get("ok"):
-        raise RuntimeError(last.get("errMsg") or "蜘蛛详情拉取失败")
-    return [u for u in (last.get("urls") or [])
-            if str(u).startswith(("http://", "https://"))]
-
-def verify_one_4k(db, rel, data_dir, timeout=30, probe=None):
-    """验真一条关系：任一线路宽≥3840 判真4K；全部候选都测出分辨率且都<3840 判假4K；
-    其余（取不到地址/测不出/部分未知）判未知，不删。结果落 verify_results。"""
-    probe = probe or (lambda u: probe_url_resolution(u, timeout=10))
-    status, width, height, play_url, reason = "unknown", 0, 0, "", ""
-    try:
-        urls = fetch_play_urls(db, rel, data_dir, timeout=timeout)[:3]
-        if not urls:
-            reason = "回源未取到播放地址"
-        else:
-            known, unknown = [], 0
-            for u in urls:
-                try:
-                    w, h = probe(u)
-                except Exception:
-                    w, h = 0, 0
-                if w:
-                    known.append((w, h, u))
-                else:
-                    unknown += 1
-            if known:
-                width, height, play_url = max(known)
-                if width >= 3840:
-                    status, reason = "true", f"实测 {width}x{height}"
-                elif unknown == 0:
-                    status, reason = "fake", f"实测最高 {width}x{height}，低于4K"
-                else:
-                    reason = f"已知最高 {width}x{height}，另有{unknown}条线路测不出"
-            else:
-                play_url = urls[0]
-                reason = "播放地址测不出分辨率"
-                if not shutil.which("ffprobe"):
-                    reason += "（环境无 ffprobe）"
-    except Exception as e:
-        reason = f"{type(e).__name__}: {e}"[:300]
-    db.exec(
-        "INSERT INTO verify_results(videoSourceId,vid,sourceId,status,width,height,playUrl,reason,checkedAt)"
-        " VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(videoSourceId) DO UPDATE SET"
-        " vid=excluded.vid,sourceId=excluded.sourceId,status=excluded.status,width=excluded.width,"
-        " height=excluded.height,playUrl=excluded.playUrl,reason=excluded.reason,checkedAt=excluded.checkedAt",
-        (rel["id"], rel["vid"], rel["sourceId"], status, width, height,
-         play_url, reason, int(time.time() * 1000)))
-    return {"id": rel["id"], "vid": rel["vid"], "status": status,
-            "width": width, "height": height, "reason": reason}
-
-def suspect_4k_relations(db, source_ids=None):
-    rows = db.q(
-        "SELECT vs.*,v.title AS vtitle,v.remarks AS vremarks,v.typeName AS vtypeName,"
-        " s.name AS sourceName FROM video_sources vs"
-        " JOIN videos v ON v.vid=vs.vid JOIN sources s ON s.id=vs.sourceId"
-        " ORDER BY vs.id")
-    if source_ids:
-        wanted = {int(i) for i in source_ids}
-        rows = [r for r in rows if r["sourceId"] in wanted]
-    return [r for r in rows if is_suspect_4k(
-        {"title": r["vtitle"], "remarks": r["vremarks"] or r["remarks"],
-         "typeName": r["vtypeName"]})]
-
-def verify_4k(db, data_dir, source_ids=None, progress=None, cancel=None,
-              timeout=30, concurrency=4, probe=None):
-    """对疑似4K条目批量验真，限并发。返回 {total,true,fake,unknown}。"""
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    rels = suspect_4k_relations(db, source_ids)
-    counts = {"total": len(rels), "true": 0, "fake": 0, "unknown": 0}
-    if progress:
-        progress(f"4K验真：疑似4K条目 {len(rels)} 条，并发 {max(1, min(8, concurrency))}")
-    done = 0
-    with ThreadPoolExecutor(max_workers=max(1, min(8, concurrency))) as pool:
-        futs = {pool.submit(verify_one_4k, db, r, data_dir, timeout, probe): r
-                for r in rels}
-        for fut in as_completed(futs):
-            if cancel is not None and cancel.is_set():
-                for f in futs:
-                    f.cancel()
-                raise InterruptedError("已取消")
-            rel = futs[fut]
-            try:
-                r = fut.result()
-            except Exception as e:
-                r = {"status": "unknown", "reason": f"{type(e).__name__}: {e}"}
-            counts[r["status"]] = counts.get(r["status"], 0) + 1
-            done += 1
-            if progress:
-                progress(f"验真 {done}/{len(rels)} {rel['vtitle']}（{rel['sourceName']}）"
-                         f" -> {r['status']} {r.get('reason') or ''}")
-    if progress:
-        progress(f"4K验真完成：真4K {counts['true']}，假4K {counts['fake']}，未知 {counts['unknown']}")
-    return counts
-
-def delete_fake_4k(db, preview=False):
-    """删除假4K关系条目；独占片目随之删除，共享片目保留重算。未知/真4K不动。"""
-    rows = db.q("SELECT vs.id,vs.vid,v.title FROM verify_results vr"
-                " JOIN video_sources vs ON vs.id=vr.videoSourceId"
-                " JOIN videos v ON v.vid=vs.vid WHERE vr.status='fake'")
-    vids = sorted({r["vid"] for r in rows})
-    orphan = 0
-    for vid in vids:
-        total = db.one("SELECT COUNT(*) n FROM video_sources WHERE vid=?", (vid,))["n"]
-        fake = sum(1 for r in rows if r["vid"] == vid)
-        if total <= fake:
-            orphan += 1
-    result = {"fake_entries": len(rows), "videos": len(vids),
-              "orphan_videos": orphan, "titles": [r["title"] for r in rows[:30]]}
-    if preview or not rows:
-        return result
-    now = int(time.time() * 1000)
-    with db.lock:
-        db.con.execute("DELETE FROM video_sources WHERE id IN"
-                       " (SELECT videoSourceId FROM verify_results WHERE status='fake')")
-        db.con.execute("DELETE FROM verify_results WHERE status='fake'")
-        db.con.execute("DELETE FROM verify_results WHERE videoSourceId NOT IN"
-                       " (SELECT id FROM video_sources)")
-        db.con.execute("DELETE FROM videos WHERE vid NOT IN (SELECT vid FROM video_sources)")
-        for vid in vids:
-            db.con.execute(
-                "UPDATE videos SET srcCount=(SELECT COUNT(DISTINCT sourceId) FROM video_sources WHERE vid=?) WHERE vid=?",
-                (vid, vid))
-        db.con.execute(
-            "INSERT INTO delete_log(ts,method,reason,sourceName,sourceApi,exclusive,shared)"
-            " VALUES(?,?,?,?,?,?,?)",
-            (now, "fake4k", f"删除假4K条目 {len(rows)} 条", "", "", orphan,
-             len(vids) - orphan))
-        db.con.commit()
-    result["deleted"] = len(rows)
-    return result
 
 # ---------------- 快照导出/导入 ----------------
 def export_snapshot(db, out_gz_path):
@@ -1043,7 +721,6 @@ def export_snapshot(db, out_gz_path):
         con.execute("DROP TABLE IF EXISTS import_registry")
         con.execute("DROP TABLE IF EXISTS poolweb_settings")
         con.execute("DROP TABLE IF EXISTS delete_log")
-        con.execute("DROP TABLE IF EXISTS verify_results")
         con.execute("DELETE FROM checks")
         con.execute("UPDATE video_sources SET detail='',detailAt=0,vodTime=''")
         con.execute("UPDATE videos SET vodTime=''")
@@ -1068,7 +745,7 @@ def export_snapshot(db, out_gz_path):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-def import_snapshot(db, gz_bytes, filename=""):
+def import_snapshot(db, gz_bytes):
     if len(gz_bytes) > MAX_SNAPSHOT_BYTES:
         raise ValueError("快照过大")
     raw = gzip.decompress(gz_bytes) if gz_bytes[:2] == b"\x1f\x8b" else gz_bytes
@@ -1084,17 +761,12 @@ def import_snapshot(db, gz_bytes, filename=""):
         tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"sources", "videos", "video_sources"} <= tables:
             raise ValueError("快照缺少 sources/videos/video_sources 表")
-        snap_counts = {t: src.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-                       for t in ("sources", "videos", "video_sources")}
-        before = db.stats()
         # 源按 api+name 合并，片库按 vid 合并，关系按新源 id 重映射
         id_map = {}
-        sources_added = 0
         for r in src.execute("SELECT * FROM sources"):
             d = dict(r)
-            sid, added = db.add_source(d.get("name") or "", d.get("api") or "", d.get("kind") or "py",
+            sid, _ = db.add_source(d.get("name") or "", d.get("api") or "", d.get("kind") or "py",
                                    d.get("ext") or "", d.get("origin") or "", d.get("playerUrl") or "")
-            sources_added += 1 if added else 0
             id_map[d["id"]] = sid
             db.exec("UPDATE sources SET health=?,enabled=? WHERE id=?",
                     (d.get("health") or 0, d.get("enabled", 1), sid))
@@ -1119,21 +791,7 @@ def import_snapshot(db, gz_bytes, filename=""):
                          d.get("pic") or "", d.get("remarks") or "", d.get("lastSeen") or now))
                 n += 1
         src.close()
-        after = db.stats()
-        base_name = os.path.basename(str(filename or ""))
-        legacy = bool(base_name) and base_name != SNAPSHOT_FILENAME and base_name.endswith("_source_pool.db.gz")
-        return {"format": "源池快照", "filename": base_name or SNAPSHOT_FILENAME,
-                "legacy_name": legacy,
-                "name_note": ("旧名快照已兼容导入，新导出名为 " + SNAPSHOT_FILENAME) if legacy else "",
-                "sources": snap_counts["sources"], "sources_added": sources_added,
-                "duplicate_sources": snap_counts["sources"] - sources_added,
-                "videos": snap_counts["videos"],
-                "videos_added": after["videos"] - before["videos"],
-                "video_sources": snap_counts["video_sources"],
-                "video_sources_added": n,
-                "video_sources_skipped": snap_counts["video_sources"] - n,
-                "library_before": {k: before[k] for k in ("sources", "videos", "video_sources")},
-                "library_after": {k: after[k] for k in ("sources", "videos", "video_sources")}}
+        return {"sources": len(id_map), "video_sources_added": n}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1194,31 +852,6 @@ def _extract_idj(obj, origin, sources, registry, depth=0):
         if isinstance(v, (dict, list)):
             _extract_idj(v, origin, sources, registry, depth + 1)
 
-def tolerant_json_loads(raw):
-    """容错解析 TVBox 配置：# 注释行、// 与 /* */ 注释、尾逗号、非法转义(\' 等)。"""
-    try:
-        return json.loads(raw)
-    except Exception:
-        pass
-    cleaned = "\n".join(ln for ln in raw.splitlines()
-                          if not ln.strip().startswith("#"))
-    cleaned = re.sub(r"(?m)^\s*//.*$", "", cleaned)
-    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.S)
-    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
-    # 非法转义成对扫描：\\? 等合法转义不动，\' \? 等非法转义去掉反斜杠
-    def _fix_escape(m):
-        c = m.group(1)
-        if c == "u":
-            return m.group(0) if re.fullmatch(r"[0-9a-fA-F]{4}", m.group(2) or "") else "u"
-        return m.group(0) if c in '"\\/bfnrt' else c
-    cleaned = re.sub(r"\\(u)([0-9a-fA-F]{0,4})|\\(.)",
-                     lambda m: _fix_escape(m) if m.group(1) else
-                     (m.group(0) if m.group(3) in '"\\/bfnrt' else m.group(3)), cleaned)
-    try:
-        return json.loads(cleaned)
-    except Exception:
-        return None
-
 def parse_any_format(text, origin=""):
     """自动识别订阅格式。返回 {format, sources, registry, warehouses, counts}。
     sources 可采集(cms/py)，registry 为登记不采集(live/jar/unknown)，不静默丢弃。"""
@@ -1244,11 +877,15 @@ def parse_any_format(text, origin=""):
                                         f"直播订阅只登记（{n} 个频道），不进片库采集", origin))
         result["counts"] = {"live": 1}
         return result
-    # JSON 类（容错：#注释/非法转义/尾逗号，真实 TVBox 配置常见）
-    data = tolerant_json_loads(raw)
+    # JSON 类
+    cleaned = re.sub(r"(?m)^\s*//.*$", "", raw)
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.S)
+    try:
+        data = json.loads(cleaned)
+    except Exception:
+        data = None
     if data is not None:
-        if isinstance(data, dict) and (isinstance(data.get("sites"), list)
-                                       or isinstance(data.get("urls"), list)):
+        if isinstance(data, dict) and isinstance(data.get("sites"), list):
             result["format"] = "TVBox配置"
             for site in data.get("sites") or []:
                 if not isinstance(site, dict):
@@ -1261,13 +898,11 @@ def parse_any_format(text, origin=""):
                 if api.startswith("csp_"):
                     result["registry"].append(_reg(name, api, "jar", "unsupported", "JAR/csp_ 蜘蛛不支持采集", origin))
                     continue
-                if api.startswith(("./", "../")) and str(origin).startswith("http"):
-                    api = urllib.parse.urljoin(origin, api)
                 ext = site.get("ext") or ""
                 if not isinstance(ext, str):
                     ext = json.dumps(ext, ensure_ascii=False)
                 kind = guess_kind(api, site.get("type"))
-                result["sources"].append(_src(name, api, kind, ext, origin, str(site.get("playerUrl") or site.get("playUrl") or site.get("play_url") or "")))
+                result["sources"].append(_src(name, api, kind, ext, origin, str(site.get("playerUrl") or "")))
             for live in data.get("lives") or []:
                 if isinstance(live, dict):
                     result["registry"].append(_reg(str(live.get("name") or "直播"), str(live.get("url") or ""),
@@ -1327,7 +962,6 @@ def parse_any_format(text, origin=""):
     return result
 
 def import_parsed(db, parsed):
-    before = db.stats()
     added = 0
     for src in parsed["sources"]:
         if db.add_source(src["name"], src["api"], src["kind"], src["ext"], src["origin"], src["playerUrl"])[1]:
@@ -1339,18 +973,10 @@ def import_parsed(db, parsed):
         if not exist:
             db.exec("INSERT INTO import_registry(name,api,kind,status,reason,origin,createdAt) VALUES(?,?,?,?,?,?,?)",
                     (r["name"], r["api"], r["kind"], r["status"], r["reason"], r["origin"], now))
-    after = db.stats()
-    reasons = {}
-    for r in parsed["registry"]:
-        reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
     return {"format": parsed["format"], "counts": parsed.get("counts") or {},
             "added": added, "sources": len(parsed["sources"]),
-            "duplicate_sources": len(parsed["sources"]) - added,
-            "registered": len(parsed["registry"]), "registry_reasons": reasons,
-            "registry": parsed["registry"][:50],
-            "library_before": {k: before[k] for k in ("sources", "videos", "video_sources")},
-            "library_after": {k: after[k] for k in ("sources", "videos", "video_sources")},
-            "videos_delta": after["videos"] - before["videos"]}
+            "registered": len(parsed["registry"]),
+            "registry": parsed["registry"][:50]}
 
 # ---------------- 1.0.0-rebuild 新增：自动删不合格/选中删除/清理重置/多 py 上传 ----------------
 SETTINGS_DEFAULTS = {"auto_delete": "1", "health_threshold": "30", "consec_threshold": "3"}
@@ -1413,7 +1039,6 @@ def delete_sources(db, ids, method="manual", reason="", data_dir=None):
         f"SELECT DISTINCT vid FROM video_sources WHERE sourceId IN ({ph})", real_ids)]
     now = int(time.time() * 1000)
     with db.lock:
-        db.con.execute(f"DELETE FROM verify_results WHERE sourceId IN ({ph})", real_ids)
         db.con.execute(f"DELETE FROM video_sources WHERE sourceId IN ({ph})", real_ids)
         db.con.execute(f"DELETE FROM checks WHERE sourceId IN ({ph})", real_ids)
         db.con.execute(f"DELETE FROM sources WHERE id IN ({ph})", real_ids)
@@ -1487,14 +1112,14 @@ def reset_all(db, data_dir):
     """重置清空：恢复最初安装状态。"""
     counts = db.stats()
     with db.lock:
-        for t in ("verify_results", "video_sources", "checks", "videos", "sources",
-                  "import_registry", "delete_log", "poolweb_settings", "meta"):
+        for t in ("video_sources", "checks", "videos", "sources", "import_registry",
+                  "delete_log", "poolweb_settings", "meta"):
             db.con.execute(f"DELETE FROM {t}")
         db.con.commit()
     for sub in ("uploads", "spiders"):
         shutil.rmtree(os.path.join(data_dir, sub), ignore_errors=True)
-    import glob as _glob
-    for gz in _glob.glob(os.path.join(data_dir, "*_source_pool.db.gz")):
+    gz = os.path.join(data_dir, "fnstream_source_pool.db.gz")
+    if os.path.isfile(gz):
         try: os.remove(gz)
         except OSError: pass
     return {"reset": True, "cleared": counts, "settings": get_settings(db)}
@@ -1545,38 +1170,28 @@ button{cursor:pointer;background:#2456a6}button:hover{background:#2f6fd0}
 table{width:100%;border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid #333;padding:6px;text-align:left;word-break:break-all}
 img.poster{width:54px;height:76px;object-fit:cover;border-radius:4px;background:#333}
 #log{white-space:pre-wrap;background:#000;padding:10px;border-radius:8px;max-height:260px;overflow:auto;font-size:12px}
-.ok{color:#5d5}.bad{color:#f66}button:disabled{opacity:.55;cursor:wait}
-#importStatus{display:none;border:1px solid #7a4a1e;border-radius:8px;padding:10px;margin:8px 0}
-.impbar{height:10px;background:#333;border-radius:5px;overflow:hidden;margin-top:6px}
-.impbar i{display:block;height:100%;width:35%;background:#2f6fd0;border-radius:5px;animation:impslide 1.1s infinite alternate}
-@keyframes impslide{from{margin-left:0}to{margin-left:65%}}.grid{display:flex;flex-wrap:wrap;gap:10px}.grid .card{flex:1;min-width:280px}</style></head>
+.ok{color:#5d5}.bad{color:#f66}.grid{display:flex;flex-wrap:wrap;gap:10px}.grid .card{flex:1;min-width:280px}</style></head>
 <body><h2>PoolWeb 源池工具</h2><div id="stats"></div>
 <div class="card"><h3>导入源</h3>
-<input id="cfgUrl" size="60" placeholder="TVBox 配置 URL"><button class="impBtn" onclick="importUrl()">导入配置</button><br>
-<textarea id="cfgText" rows="4" cols="80" placeholder="或粘贴 TVBox 配置 JSON"></textarea><button class="impBtn" onclick="importText()">粘贴导入</button>
+<input id="cfgUrl" size="60" placeholder="TVBox 配置 URL"><button onclick="importUrl()">导入配置</button><br>
+<textarea id="cfgText" rows="4" cols="80" placeholder="或粘贴 TVBox 配置 JSON"></textarea><button onclick="importText()">粘贴导入</button>
 <hr>手动加源：<input id="mName" placeholder="名称"><input id="mApi" size="50" placeholder="CMS 接口或 .py 蜘蛛地址">
 <select id="mKind"><option value="cms">CMS</option><option value="py">py 蜘蛛</option></select>
-<input id="mExt" placeholder="ext(可选)"><button class="impBtn" onclick="addManual()">添加</button>
-<hr>导入配置文件：<input type="file" id="cfgFile"><button class="impBtn" onclick="importCfgFile()">导入文件</button><br>导入已有快照：<input type="file" id="snapFile" accept=".gz,.db"><button class="impBtn" onclick="importSnap()">导入快照</button>
+<input id="mExt" placeholder="ext(可选)"><button onclick="addManual()">添加</button>
+<hr>导入配置文件：<input type="file" id="cfgFile"><button onclick="importCfgFile()">导入文件</button><br>导入已有快照：<input type="file" id="snapFile" accept=".gz,.db"><button onclick="importSnap()">导入快照</button>
 <hr>上传 py 蜘蛛（可多选/拖拽）：<input type="file" id="pyFiles" accept=".py" multiple>
-<button class="impBtn" onclick="uploadPy()">上传登记</button>
+<button onclick="uploadPy()">上传登记</button>
 <div id="pyDrop" style="border:1px dashed #555;border-radius:8px;padding:12px;margin:6px 0">把多个 .py 文件拖到这里上传</div>
-<div id="importStatus"></div>
-<div id="importResult" style="display:none;border:1px solid #2f6fd0;border-radius:8px;padding:10px;margin:8px 0"></div>
 <div id="registry"></div></div>
 <div class="card"><h3>源列表</h3>
 每分类采集页数 <input id="pages" type="number" value="3" min="1" max="100" style="width:60px">
 <button onclick="job('check')">全部体检</button><button onclick="openCatPanel(null)">全部采集（选分类）</button>
-<button onclick="job('verify4k')" style="background:#7a4a1e">4K验真（疑似条目）</button>
 <button onclick="cancelJob()">取消任务</button>
 <div id="catPanel" style="display:none;border:1px solid #444;border-radius:8px;padding:10px;margin:8px 0">
 <b>选择要采集的分类</b> <span id="catPanelInfo"></span><br>
 <button onclick="catSelectAll(true)">全选</button><button onclick="catSelectAll(false)">取消全选</button>
 <button onclick="catSelectInvert()">反选</button>
 <button onclick="catPreset()">常用预设（短剧/剧集/动漫/综艺/电影）</button>
-<button onclick="catPreset4k()" style="background:#7a4a1e">4K预设</button>
-<label><input type="checkbox" id="only4k"> 只留疑似4K（标题/备注含4K/2160/UHD/蓝光/杜比）</label>
-<span id="cat4kInfo"></span>
 <button onclick="startCollectSelected()" style="background:#1e7a34">开始采集选中分类</button>
 <button onclick="document.getElementById('catPanel').style.display='none'">关闭</button>
 <div id="catGroups"></div><div id="catFailed"></div></div>
@@ -1605,68 +1220,15 @@ img.poster{width:54px;height:76px;object-fit:cover;border-radius:4px;background:
 <option value="dj">短剧</option><option value="ds">剧集</option><option value="dm">动漫</option>
 <option value="zy">综艺</option><option value="dy">电影</option><option value="se">少儿</option>
 <option value="jl">纪录片</option><option value="ts">听书</option><option value="other">其他</option></select>
-<select id="verifySel"><option value="">全部验真状态</option><option value="true">真4K</option>
-<option value="fake">假4K</option><option value="unknown">未知</option>
-<option value="unverified">未验真</option></select>
-<button onclick="loadVideos(1)">搜索</button>
-<button onclick="deleteFake4k()" style="background:#8a2020">删除假4K条目</button><span id="vinfo"></span>
+<button onclick="loadVideos(1)">搜索</button><span id="vinfo"></span>
 <div class="grid" id="videos"></div><button onclick="loadVideos(page-1)">上一页</button>
 <button onclick="loadVideos(page+1)">下一页</button></div>
 <script>
 let page=1;
-async function api(path,body,timeoutMs){const ctl=new AbortController();
- const timer=setTimeout(()=>ctl.abort(),timeoutMs||120000);let r;
- try{r=await fetch(path,{method:body?'POST':'GET',signal:ctl.signal,
-  headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})}
- catch(e){clearTimeout(timer);
-  throw new Error(e.name==='AbortError'?'请求超时（'+Math.round((timeoutMs||120000)/1000)+'秒），链接太慢或服务无响应，请重试':'网络请求失败：'+e.message)}
- clearTimeout(timer);let d=null;const txt=await r.text();
- try{d=JSON.parse(txt)}catch(e){}
- if(!r.ok)throw new Error((d&&d.error)||('服务返回 '+r.status+(txt?('：'+txt.slice(0,200)):'')));
- if(d===null)throw new Error('服务返回了非 JSON 内容，导入未完成');
- return d}
-let impTimer=null;
-function importBusy(title){try{const box=document.getElementById('importStatus');box.style.display='block';
- const t0=Date.now();
- const tick=()=>{box.innerHTML='<b>'+esc(title)+' 导入中…</b> 已等待 '+Math.round((Date.now()-t0)/1000)+
-  ' 秒（直连优先，慢链接请耐心等待，超时会报错）<div class="impbar"><i></i></div>'};
- tick();clearInterval(impTimer);impTimer=setInterval(tick,500);
- document.querySelectorAll('.impBtn').forEach(b=>b.disabled=true);
- document.getElementById('importResult').style.display='none';
- try{box.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(e){}}catch(e){}}
-function importDone(ok,title){try{clearInterval(impTimer);
- document.querySelectorAll('.impBtn').forEach(b=>b.disabled=false);
- const box=document.getElementById('importStatus');
- box.innerHTML=ok?('<b class="ok">'+esc(title)+' 导入完成</b>，结果见下方')
-                 :('<b class="bad">'+esc(title)+' 导入失败</b>，原因见下方')}catch(e){try{document.querySelectorAll('.impBtn').forEach(b=>b.disabled=false)}catch(_){}}}
-async function runImport(title,fn){importBusy(title);
- try{const r=await fn();importDone(true,title);return r}
- catch(e){importDone(false,title);showImportError(title,e);return null}}
+async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET',
+ headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+ const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);return d}
 function log(m){document.getElementById('log').textContent+=m+'\\n'}
-function showImportResult(title,r){try{
- const box=document.getElementById('importResult');box.style.display='block';
- const rows=[r];(r.warehouses||[]).forEach(w=>{if(!w.error)rows.push(w)});
- const sum=k=>rows.reduce((a,x)=>a+(x[k]||0),0);
- const reasons={};rows.forEach(x=>{Object.entries(x.registry_reasons||{}).forEach(([k,v])=>reasons[k]=(reasons[k]||0)+v)});
- let h='<b>导入结果：'+esc(title)+'</b><br>';
- if(r.format)h+='识别格式：'+esc(r.format)+'<br>';
- if(r.fetch_note)h+=esc(r.fetch_note)+'<br>';
- if(r.note)h+='<b>'+esc(r.note)+'</b><br>';
- if(r.filename)h+='文件：'+esc(r.filename)+(r.name_note?'（'+esc(r.name_note)+'）':'')+'<br>';
- if(r.videos!==undefined&&r.video_sources!==undefined)
-  h+='快照含源 '+r.sources+' 个、片目 '+r.videos+' 部、对应关系 '+r.video_sources+' 条<br>';
- h+='新增源 '+(sum('added')+(r.sources_added||0))+' 个，重复跳过 '+sum('duplicate_sources')+' 个，登记不支持 '+sum('registered')+' 个<br>';
- if(Object.keys(reasons).length)h+='登记原因：'+Object.entries(reasons).map(([k,v])=>esc(k)+' ×'+v).join('；')+'<br>';
- if(r.videos_added!==undefined)h+='片目新增 '+r.videos_added+' 部，对应关系新增 '+r.video_sources_added+' 条、跳过 '+r.video_sources_skipped+' 条<br>';
- const after=r.library_after,before=r.library_before;
- if(after)h+='片库变化：源 '+(before?before.sources:'?')+'→'+after.sources+'，片目 '+(before?before.videos:'?')+'→'+after.videos+'，对应关系 '+(before?before.video_sources:'?')+'→'+after.video_sources+'<br>';
- (r.warehouses||[]).forEach(w=>{h+='多仓「'+esc(w.warehouse)+'」：'+(w.error?('失败 '+esc(w.error)):('新增源 '+(w.added||0)+' 个，登记 '+(w.registered||0)+' 个'))+'<br>'});
- if(r.results)h+=r.results.map(x=>esc(x.filename)+'：'+(x.ok?('成功'+(x.added?'（新增源）':'（重复）')):('失败 '+esc(x.error)))).join('<br>');
- box.innerHTML=h;log('导入结果已显示在导入区');
- try{box.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(e){}}catch(e){try{log('导入结果显示异常:'+e.message)}catch(_){}}}
-function showImportError(title,e){try{const box=document.getElementById('importResult');box.style.display='block';
- box.innerHTML='<b>导入结果：'+esc(title)+' 失败</b><br><span class="bad">'+esc(e.message)+'</span>';log('错误:'+e.message);
- try{box.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(_){}}catch(_){}}
 async function refresh(){const s=await api('/api/stats');
  document.getElementById('stats').textContent=`源 ${s.sources}(启用${s.enabled}) · 片目 ${s.videos} · 对应关系 ${s.video_sources} · 分类 `+
  s.cats.map(c=>c.cat+':'+c.n).join(' ');
@@ -1677,16 +1239,9 @@ async function refresh(){const s=await api('/api/stats');
   <td>${r.avgLat>0?r.avgLat+'ms':'-'}</td>
   <td><button onclick="job('check',[${r.id}])">体检</button><button onclick="openCatPanel([${r.id}])">采集</button>
   <button onclick="delSrc(${r.id})">删除</button></td></tr>`).join('')}
-async function importUrl(){if(!cfgUrl.value.trim()){showImportError('配置链接',new Error('请先填写配置链接'));return}
- const r=await runImport('配置链接',()=>api('/api/import_config',{url:cfgUrl.value.trim()}));
- if(r){showImportResult('配置链接',r);await refresh().catch(()=>{});loadRegistry()}}
-async function importText(){if(!cfgText.value.trim()){showImportError('粘贴导入',new Error('请先粘贴配置内容'));return}
- const r=await runImport('粘贴导入',()=>api('/api/import_config',{text:cfgText.value}));
- if(r){showImportResult('粘贴导入',r);await refresh().catch(()=>{});loadRegistry()}}
-async function addManual(){if(!mApi.value.trim()){showImportError('手动加源',new Error('请填写 CMS 接口或 .py 蜘蛛地址'));return}
- const r=await runImport('手动加源',()=>api('/api/sources',{name:mName.value,api:mApi.value.trim(),kind:mKind.value,ext:mExt.value}));
- if(r){showImportResult('手动加源',{format:mKind.value==='py'?'py蜘蛛':'CMS源',added:r.added?1:0,duplicate_sources:r.added?0:1});
-  await refresh().catch(()=>{})}}
+async function importUrl(){try{log(JSON.stringify(await api('/api/import_config',{url:cfgUrl.value})));refresh()}catch(e){log('错误:'+e.message)}}
+async function importText(){try{log(JSON.stringify(await api('/api/import_config',{text:cfgText.value})));refresh()}catch(e){log('错误:'+e.message)}}
+async function addManual(){try{log(JSON.stringify(await api('/api/sources',{name:mName.value,api:mApi.value,kind:mKind.value,ext:mExt.value})));refresh()}catch(e){log('错误:'+e.message)}}
 async function toggleSrc(id,on){await api('/api/sources/toggle',{id,enabled:on?1:0});refresh()}
 async function delSrc(id){if(confirm('删除该源及其对应关系?')){await api('/api/sources/delete',{id});refresh()}}
 async function job(kind,ids){try{log(JSON.stringify(await api('/api/job',{kind,ids:ids||null,pages:+pages.value})));poll()}catch(e){log('错误:'+e.message)}}
@@ -1701,12 +1256,9 @@ async function openCatPanel(ids){catPanelIds=ids;const panel=document.getElement
    <b>${esc(g.name)}</b></label> <small>${g.source_count} 个源 · 原始分类：${g.raw.map(r=>esc(r.name)+'('+r.source_count+'源)').join('、')}</small>
    每分类页数 <input type="number" class="catPages" data-cat="${g.cat}" value="${+pages.value||3}" min="1" max="100" style="width:55px"><br>`+
    g.entries.map(e=>`<label style="margin-right:12px"><input type="checkbox" class="catEntry" data-cat="${g.cat}"
-     data-source="${e.sourceId}" data-classid="${esc(e.classId)}" data-classname="${esc(e.className)}" data-is4k="${e.is4k?1:0}" checked>
-     ${esc(e.className)}${e.is4k?' <b style="color:#ffb84d">[4K]</b>':''}<small>（${esc(e.sourceName)}）</small></label>`).join('')+'</div>').join('')
+     data-source="${e.sourceId}" data-classid="${esc(e.classId)}" data-classname="${esc(e.className)}" checked>
+     ${esc(e.className)}<small>（${esc(e.sourceName)}）</small></label>`).join('')+'</div>').join('')
    ||'<div>没有可选分类（源未返回分类或全部拉取失败）</div>';
-  cat4kInfo.textContent='4K分类 '+catData.fourk_entries+' 个'+
-   (catData.sources_without_4k.length?'；无4K分类的源：'+catData.sources_without_4k.map(x=>x.name).join('、'):'');
-  if(!catData.fourk_entries)cat4kInfo.textContent+='（没有4K分类，4K预设无可勾选）';
   catFailed.innerHTML=catData.failed.length?'<div class="bad">分类拉取失败的源（采集时跳过）：'+
    catData.failed.map(f=>esc(f.name)+'：'+esc(f.error)).join('；')+'</div>':'';
  }catch(e){catPanelInfo.textContent='拉取分类失败：'+e.message}}
@@ -1716,12 +1268,6 @@ function catSelectAll(on){document.querySelectorAll('.catEntry,.catGroup').forEa
 function catSelectInvert(){document.querySelectorAll('.catEntry').forEach(x=>x.checked=!x.checked);
  document.querySelectorAll('.catGroup').forEach(g=>{const es=[...document.querySelectorAll(
   '.catEntry[data-cat="'+g.dataset.cat+'"]')];g.checked=es.length&&es.every(x=>x.checked)})}
-function catPreset4k(){let n=0;
- document.querySelectorAll('.catEntry').forEach(x=>{x.checked=x.dataset.is4k==='1';if(x.checked)n++});
- document.querySelectorAll('.catGroup').forEach(g=>{const es=[...document.querySelectorAll(
-  '.catEntry[data-cat="'+g.dataset.cat+'"]')];g.checked=es.length&&es.every(x=>x.checked)});
- only4k.checked=true;
- log('4K预设：勾选4K分类 '+n+' 个，其它分类已取消，并开启只留疑似4K过滤')}
 function catPreset(){const want=['dj','ds','dm','zy','dy'];
  document.querySelectorAll('.catEntry').forEach(x=>x.checked=want.includes(x.dataset.cat));
  document.querySelectorAll('.catGroup').forEach(g=>g.checked=want.includes(g.dataset.cat))}
@@ -1729,7 +1275,7 @@ async function startCollectSelected(){const selection=[...document.querySelector
   sourceId:+x.dataset.source,classId:x.dataset.classid,className:x.dataset.classname,cat:x.dataset.cat,
   pages:+(document.querySelector('.catPages[data-cat="'+x.dataset.cat+'"]').value)||+pages.value||3}));
  if(!selection.length){log('未勾选任何分类');return}
- try{log(JSON.stringify(await api('/api/job',{kind:'collect',ids:catPanelIds,pages:+pages.value,selection,only_4k:only4k.checked})));
+ try{log(JSON.stringify(await api('/api/job',{kind:'collect',ids:catPanelIds,pages:+pages.value,selection})));
   document.getElementById('catPanel').style.display='none';poll()}catch(e){log('错误:'+e.message)}}
 async function cancelJob(){log(JSON.stringify(await api('/api/job/cancel',{})))}
 let polling=false;
@@ -1737,27 +1283,18 @@ async function poll(){if(polling)return;polling=true;
  while(true){const j=await api('/api/job');document.getElementById('log').textContent=j.log.join('\\n');
   if(!j.running)break;await new Promise(r=>setTimeout(r,1000))}
  polling=false;refresh();loadVideos(1)}
-async function importCfgFile(){const f=cfgFile.files[0];
- if(!f){showImportError('导入文件',new Error('请先选择要导入的配置文件'));return}
- const r=await runImport(f.name,async()=>api('/api/import_config',{file:await fileB64(f),filename:f.name}));
- if(r){showImportResult(f.name,r);await refresh().catch(()=>{});loadRegistry()}}
+async function importCfgFile(){const f=cfgFile.files[0];if(!f)return;const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));try{log(JSON.stringify(await api('/api/import_config',{file:btoa(bin),filename:f.name})));refresh()}catch(e){log('错误:'+e.message)}}
 async function loadRegistry(){const rows=await api('/api/registry');document.getElementById('registry').innerHTML=rows.length?'<h4>登记不采集/不支持的源（'+rows.length+'）</h4>'+rows.slice(0,50).map(r=>`<div><small>[${r.kind}/${r.status}] ${r.name} ${r.api} — ${r.reason}</small></div>`).join(''):''}
-async function importSnap(){const f=snapFile.files[0];
- if(!f){showImportError('导入快照',new Error('请先选择快照文件（.db.gz）'));return}
- const r=await runImport(f.name,async()=>api('/api/import_snapshot',{data:await fileB64(f),filename:f.name}));
- if(r){showImportResult(f.name,r);await refresh().catch(()=>{});loadVideos(1)}}
+async function importSnap(){const f=snapFile.files[0];if(!f)return;
+ const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);
+ for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));
+ try{log(JSON.stringify(await api('/api/import_snapshot',{data:btoa(bin)})));refresh()}catch(e){log('错误:'+e.message)}}
 async function loadVideos(p){if(p<1)p=1;page=p;
- const d=await api(`/api/videos?q=${encodeURIComponent(q.value)}&cat=${cat.value}&verify=${verifySel.value}&page=${p}`);
+ const d=await api(`/api/videos?q=${encodeURIComponent(q.value)}&cat=${cat.value}&page=${p}`);
  vinfo.textContent=`共 ${d.total} 部，第 ${p} 页`;
  videos.innerHTML=d.items.map(v=>`<div class="card" style="max-width:220px">
   <img class="poster" src="${v.pic}" onerror="this.style.display='none'"><br><b>${v.title}</b><br>
-  <small>${v.cat} ${v.typeName||''} ${v.year||''} ${v.remarks||''} · ${v.srcCount}源${
-   v.verify_status?(' · <b>'+({true:'真4K',fake:'假4K',unknown:'验真未知'})[v.verify_status]+
-   (v.verify_width?' '+v.verify_width+'宽':'')+'</b>'):''}</small></div>`).join('')}
-async function deleteFake4k(){try{const p=await api('/api/videos/delete_fake4k',{preview:true});
- if(!p.fake_entries){log('没有假4K条目');return}
- if(!confirm('删除假4K条目 '+p.fake_entries+' 条（涉及 '+p.videos+' 部，独占 '+p.orphan_videos+' 部将整部删除）？\n'+p.titles.slice(0,20).join('\n')))return;
- log(JSON.stringify(await api('/api/videos/delete_fake4k',{})));refresh();loadVideos(1);loadDelLog()}catch(e){log('错误:'+e.message)}}
+  <small>${v.cat} ${v.typeName||''} ${v.year||''} ${v.remarks||''} · ${v.srcCount}源</small></div>`).join('')}
 function saveSort(){localStorage.setItem('poolweb_sort',sortBy.value);
  localStorage.setItem('poolweb_order',sortOrder.value);refresh()}
 sortBy.value=localStorage.getItem('poolweb_sort')||'health';
@@ -1783,14 +1320,11 @@ async function loadDelLog(){const rows=await api('/api/delete_log');
  delLog.innerHTML=rows.length?rows.slice(0,30).map(r=>`<div><small>${new Date(r.ts).toLocaleString()} [${r.method}] ${r.sourceName} — ${r.reason}</small></div>`).join(''):'无'}
 async function fileB64(f){const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);
  for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));return btoa(bin)}
-async function uploadPyFiles(list){const arr=[...list];
- if(!arr.length){showImportError('py文件上传',new Error('请先选择 .py 文件（可多选）'));return}
- const r=await runImport('py文件上传',async()=>{const files=[];
-  for(const f of arr)files.push({filename:f.name,data:await fileB64(f)});
-  return api('/api/upload_py',{files})});
- if(r){showImportResult('py文件上传',{format:'py蜘蛛文件',added:r.results.filter(x=>x.ok&&x.added).length,
-   duplicate_sources:r.results.filter(x=>x.ok&&!x.added).length,registered:r.fail_count,results:r.results});
-  await refresh().catch(()=>{})}}
+async function uploadPyFiles(list){const files=[];for(const f of list)files.push({filename:f.name,data:await fileB64(f)});
+ if(!files.length){log('未选择 py 文件');return}
+ try{const r=await api('/api/upload_py',{files});
+  r.results.forEach(x=>log(x.ok?('py上传成功 '+x.filename+' → '+x.saved_as):('py上传失败 '+x.filename+': '+x.error)));
+  refresh()}catch(e){log('错误:'+e.message)}}
 async function uploadPy(){uploadPyFiles(pyFiles.files)}
 pyDrop.ondragover=e=>{e.preventDefault();pyDrop.style.borderColor='#2f6fd0'};
 pyDrop.ondragleave=()=>pyDrop.style.borderColor='#555';
@@ -1814,7 +1348,7 @@ class App:
         self.db = PoolDB(os.path.join(data_dir, "poolweb.db"))
         self.job = Job()
 
-    def start_job(self, kind, ids, pages, selection=None, only_4k=False):
+    def start_job(self, kind, ids, pages, selection=None):
         if self.job.running:
             raise ValueError("已有任务在运行")
         if ids:
@@ -1822,7 +1356,7 @@ class App:
             srcs = [s for s in srcs if s]
         else:
             srcs = self.db.q("SELECT * FROM sources WHERE enabled=1 ORDER BY health DESC")
-        if not srcs and kind != "verify4k":
+        if not srcs:
             raise ValueError("没有可处理的源")
         # selection: [{sourceId,classId,className,cat,pages}]，只采勾选分类
         sel_by_src = None
@@ -1839,15 +1373,7 @@ class App:
         self.job.running = True
         def run():
             cat_stats = {}
-            collect_stats = {}
             try:
-                if kind == "verify4k":
-                    counts = verify_4k(self.db, self.data_dir, source_ids=ids or None,
-                                       progress=self.job.say, cancel=self.job.cancel)
-                    self.job.say(f"验真报告：疑似 {counts['total']} 条，真4K {counts['true']}，"
-                                 f"假4K {counts['fake']}，未知 {counts['unknown']}")
-                    self.job.say("任务结束 " + json.dumps(self.db.stats(), ensure_ascii=False))
-                    return
                 for src in srcs:
                     if self.job.cancel.is_set():
                         self.job.say("任务已取消"); break
@@ -1869,15 +1395,12 @@ class App:
                                     continue
                             n = collect_source(self.db, src, self.data_dir, pages=pages,
                                                progress=self.job.say, cancel=self.job.cancel,
-                                               selection=src_sel, cat_stats=cat_stats,
-                                               only_4k=only_4k, collect_stats=collect_stats)
+                                               selection=src_sel, cat_stats=cat_stats)
                             self.job.say(f"采集 {src['name']} 完成入库 {n}")
                     except InterruptedError:
                         self.job.say("任务已取消"); break
                     except Exception as e:
                         self.job.say(f"{src['name']} 失败: {type(e).__name__} {e}")
-                if kind == "collect" and only_4k:
-                    self.job.say(f"只留疑似4K过滤：跳过 {collect_stats.get('skipped_4k', 0)} 条")
                 if kind == "collect" and cat_stats:
                     self.job.say("各分类采集条数：" + "，".join(
                         f"{CAT_NAMES[c]} {cat_stats[c]}" for c in CAT_ORDER if c in cat_stats))
@@ -1928,7 +1451,6 @@ def make_handler(app):
                     self.send_json(app.db.q("SELECT * FROM delete_log ORDER BY id DESC LIMIT 200"))
                 elif p.path == "/api/videos":
                     q = (qs.get("q") or [""])[0]; cat = (qs.get("cat") or [""])[0]
-                    verify = (qs.get("verify") or [""])[0]
                     page = max(1, int((qs.get("page") or ["1"])[0])); size = 48
                     where, args = [], []
                     if q:
@@ -1936,29 +1458,19 @@ def make_handler(app):
                         args += [f"%{q}%", f"%{norm_title(q)}%"]
                     if cat:
                         where.append("cat=?"); args.append(cat)
-                    if verify in ("true", "fake", "unknown"):
-                        where.append("vid IN (SELECT vid FROM verify_results WHERE status=?)")
-                        args.append(verify)
-                    elif verify == "unverified":
-                        where.append("vid NOT IN (SELECT vid FROM verify_results)")
                     w = (" WHERE " + " AND ".join(where)) if where else ""
                     total = app.db.one(f"SELECT COUNT(*) n FROM videos{w}", args)["n"]
-                    items = app.db.q(
-                        f"SELECT videos.*,COALESCE((SELECT status FROM verify_results"
-                        f" WHERE vid=videos.vid ORDER BY CASE status WHEN 'true' THEN 0"
-                        f" WHEN 'fake' THEN 1 ELSE 2 END LIMIT 1),'') AS verify_status,"
-                        f"COALESCE((SELECT MAX(width) FROM verify_results WHERE vid=videos.vid),0)"
-                        f" AS verify_width FROM videos{w} ORDER BY lastSeen DESC LIMIT ? OFFSET ?",
-                        args + [size, (page - 1) * size])
+                    items = app.db.q(f"SELECT * FROM videos{w} ORDER BY lastSeen DESC LIMIT ? OFFSET ?",
+                                     args + [size, (page - 1) * size])
                     self.send_json({"total": total, "page": page, "items": items})
                 elif p.path == "/api/export":
-                    tmp = os.path.join(app.data_dir, SNAPSHOT_FILENAME)
+                    tmp = os.path.join(app.data_dir, "fnstream_source_pool.db.gz")
                     counts = export_snapshot(app.db, tmp)
                     with open(tmp, "rb") as f:
                         body = f.read()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/gzip")
-                    self.send_header("Content-Disposition", 'attachment; filename="' + SNAPSHOT_FILENAME + '"')
+                    self.send_header("Content-Disposition", 'attachment; filename="fnstream_source_pool.db.gz"')
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers(); self.wfile.write(body)
                 else:
@@ -1970,38 +1482,21 @@ def make_handler(app):
                 p = urllib.parse.urlparse(self.path).path
                 body = self.read_json()
                 if p == "/api/import_config":
-                    deadline = time.time() + 110
-                    if (body.get("url") or "").strip():
+                    if body.get("url"):
+                        text, _ = fetch_text(body["url"].strip())
                         origin = body["url"].strip()
-                        text, fetch_note = fetch_config_text(origin)
                     elif body.get("file"):
-                        try:
-                            text = base64.b64decode(body["file"]).decode("utf-8", "replace")
-                        except Exception as e:
-                            raise ValueError(f"导入文件解码失败：{e}")
+                        text = base64.b64decode(body["file"]).decode("utf-8", "replace")
                         origin = body.get("filename") or "文件导入"
-                    elif (body.get("text") or "").strip():
-                        text, origin = body["text"], "粘贴导入"
                     else:
-                        raise ValueError("导入内容为空：请填写链接、粘贴内容或选择文件")
-                    if not text.strip():
-                        raise ValueError("导入内容为空（链接返回了空内容或文件为空）")
+                        text, origin = body.get("text") or "", "粘贴导入"
                     parsed = parse_any_format(text, origin)
                     report = import_parsed(app.db, parsed)
-                    if 'fetch_note' in locals() and fetch_note:
-                        report["fetch_note"] = fetch_note
-                    if not report["added"] and report["duplicate_sources"]:
-                        report["note"] = "全部为已导入过的重复源，未新增（源已在列表中）"
-                    # 多仓 urls 展开一层，整体 110 秒截止，超时逐仓点名不挂死
+                    # 多仓 urls 展开一层
                     wh_reports = []
                     for wh in parsed.get("warehouses") or []:
-                        remain = deadline - time.time()
-                        if remain < 3:
-                            wh_reports.append({"warehouse": wh["name"] or wh["url"],
-                                               "error": "导入总时长超限（110秒），该仓未拉取，请单独导入该仓链接"})
-                            continue
                         try:
-                            wh_text, _note = fetch_config_text(wh["url"])
+                            wh_text, _ = fetch_text(wh["url"])
                             wh_parsed = parse_any_format(wh_text, wh["url"])
                             wh_reports.append({"warehouse": wh["name"] or wh["url"],
                                                **import_parsed(app.db, wh_parsed)})
@@ -2010,16 +1505,6 @@ def make_handler(app):
                                                "error": f"{type(e).__name__}: {e}"})
                     if wh_reports:
                         report["warehouses"] = wh_reports
-                    total_added = report["added"] + sum(w.get("added", 0) for w in wh_reports)
-                    total_reg = report["registered"] + sum(w.get("registered", 0) for w in wh_reports)
-                    total_dup = report["duplicate_sources"] + sum(
-                        w.get("duplicate_sources", 0) for w in wh_reports)
-                    if not total_added and not total_reg and not total_dup and not wh_reports:
-                        raise ValueError("未识别出可导入的源：内容格式不支持或源列表为空"
-                                         f"（识别格式 {report['format']}）")
-                    if wh_reports and not total_added and not total_reg and not total_dup:
-                        errs = "；".join(w.get("error", "") for w in wh_reports if w.get("error"))
-                        raise ValueError("多仓导入全部失败：" + (errs or "各仓均无可导入源"))
                     self.send_json(report)
                 elif p == "/api/sources":
                     api = (body.get("api") or "").strip()
@@ -2059,30 +1544,20 @@ def make_handler(app):
                         raise ValueError("重置清空需输入 RESET 确认")
                     self.send_json(reset_all(app.db, app.data_dir))
                 elif p == "/api/upload_py":
-                    if not body.get("files"):
-                        raise ValueError("未选择 py 文件")
-                    self.send_json(upload_py_files(app.db, app.data_dir, body["files"]))
+                    self.send_json(upload_py_files(app.db, app.data_dir, body.get("files") or []))
                 elif p == "/api/collect_categories":
                     self.send_json(list_collect_categories(app.db, app.data_dir,
                                                            ids=body.get("ids") or None))
                 elif p == "/api/job":
                     self.send_json(app.start_job(body.get("kind"), body.get("ids"),
                                                  max(1, min(100, int(body.get("pages") or 3))),
-                                                 selection=body.get("selection"),
-                                                 only_4k=bool(body.get("only_4k"))))
-                elif p == "/api/videos/delete_fake4k":
-                    self.send_json(delete_fake_4k(app.db, preview=bool(body.get("preview"))))
+                                                 selection=body.get("selection")))
                 elif p == "/api/job/cancel":
                     app.job.cancel.set()
                     self.send_json({"ok": True})
                 elif p == "/api/import_snapshot":
-                    if not body.get("data"):
-                        raise ValueError("未选择快照文件")
-                    try:
-                        data = base64.b64decode(body["data"])
-                    except Exception as e:
-                        raise ValueError(f"快照文件解码失败：{e}")
-                    self.send_json(import_snapshot(app.db, data, body.get("filename") or ""))
+                    data = base64.b64decode(body.get("data") or "")
+                    self.send_json(import_snapshot(app.db, data))
                 else:
                     self.send_json({"error": "not found"}, 404)
             except Exception as e:
