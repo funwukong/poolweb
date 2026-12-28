@@ -724,3 +724,37 @@ class TestImportFeedbackRebuild5(unittest.TestCase):
             self.assertEqual((d["added"], d["duplicate_sources"]), (0, 2))
         finally:
             srv.shutdown()
+
+
+class TestCjShapeRebuild6(unittest.TestCase):
+    """rebuild6：ge6bu6 cj.json 形态（sites type0/1/4 + lives + playUrl 字段变体）
+    与 GitHub raw 直连失败镜像兜底。"""
+    CJ_SHAPE = json.dumps({"sites": [
+        {"key": "a", "name": "独播类", "type": 4, "api": "http://example.com/api/x?do=py"},
+        {"key": "b", "name": "采集A", "type": 1, "api": "https://example.com/api.php/provide/vod/?ac=list"},
+        {"key": "c", "name": "采集B", "type": 0, "api": "https://example.com/api/xml.php",
+         "playUrl": "https://example.com/watch?url="},
+    ], "lives": [{"name": "adult", "url": "https://example.com/adult.m3u"}]})
+    def test_cj_shape_parse_and_playurl_variant(self):
+        r = pw.parse_any_format(self.CJ_SHAPE, "https://raw.githubusercontent.com/ge6bu6/1/refs/heads/main/cj.json")
+        self.assertEqual(r["format"], "TVBox配置")
+        self.assertEqual(r["counts"], {"cms": 3, "live": 1})
+        self.assertEqual(r["sources"][2]["playerUrl"], "https://example.com/watch?url=")
+    def test_github_mirror_fallback(self):
+        calls = []
+        def fake(url, timeout=20):
+            calls.append(url)
+            if "raw.githubusercontent.com" in url and "gh-proxy" not in url:
+                raise TimeoutError("timed out")
+            return '{"sites":[]}', 200
+        text, note = pw.fetch_config_text(
+            "https://raw.githubusercontent.com/ge6bu6/1/refs/heads/main/cj.json", fetcher=fake)
+        self.assertIn("sites", text)
+        self.assertIn("镜像", note)
+        self.assertEqual(len(calls), 2)
+        # 非 GitHub 链接不走镜像，失败逐路点名
+        def fail(url, timeout=20):
+            raise OSError("boom")
+        with self.assertRaises(ValueError) as cm:
+            pw.fetch_config_text("https://example.com/cfg.json", fetcher=fail)
+        self.assertIn("粘贴导入", str(cm.exception))
