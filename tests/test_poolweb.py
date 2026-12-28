@@ -653,3 +653,74 @@ class TestSnapshotRenameImportResult(unittest.TestCase):
         self.assertEqual((rep["added"], rep["duplicate_sources"], rep["registered"]), (1, 1, 1))
         self.assertTrue(any("JAR" in k for k in rep["registry_reasons"]))
         self.assertEqual(rep["library_after"]["sources"], rep["library_before"]["sources"] + 1)
+
+
+class TestImportFeedbackRebuild5(unittest.TestCase):
+    """rebuild5：导入没动静修复。真实样本 atsushi444 tvbox.json 含 # 注释行与
+    非法转义 \\'，旧解析掉进 txt 兜底产出垃圾源；多仓 urls 无 sites 导入 0 源。"""
+    ATSUSHI_SHAPE = """{
+"spider":"./jar/x.jar",
+#"spider": "./jar/custom.jar",
+"lives":[{"name":"TV","type":0,"url":"https://example.com/tv.m3u"}],
+"sites":[
+{"key":"a","name":"如意资源","type":1,"api":"https://example.com/api.php/provide/vod/"},
+{"key":"b","name":"py源","type":3,"api":"./py/spider.py"},
+{"key":"c","name":"磁力","type":3,"api":"csp_BLSGod"},
+{"key":"d","name":"XBPQ","type":3,"api":"csp_XBPQ","ext":{"简介":"document.title=\\'&&\\'","规则":"http.*?/play.{0,3}\\\\?[^url]{2,8}=.*"}},
+],
+"rules":[{"host":"x","rule":["http.*?/play.{0,3}\\\\?[^url]{2,8}=.*"]}]
+}"""
+    def test_tolerant_tvbox_hash_comment_and_bad_escape(self):
+        url = "https://raw.githubusercontent.com/atsushi444/tvbox/refs/heads/main/tvbox.json"
+        r = pw.parse_any_format(self.ATSUSHI_SHAPE, url)
+        self.assertEqual(r["format"], "TVBox配置")
+        self.assertEqual([s["name"] for s in r["sources"]], ["如意资源", "py源"])
+        # 相对 py 地址按配置链接补全
+        self.assertEqual(r["sources"][1]["api"],
+                         "https://raw.githubusercontent.com/atsushi444/tvbox/refs/heads/main/py/spider.py")
+        self.assertEqual(r["counts"], {"cms": 1, "py": 1, "jar": 2, "live": 1})
+    def test_multiwarehouse_urls_only(self):
+        r = pw.parse_any_format(json.dumps(
+            {"urls": [{"name": "仓1", "url": "https://example.com/a.json"}]}), "t")
+        self.assertEqual(r["format"], "TVBox多仓")
+        self.assertEqual(len(r["warehouses"]), 1)
+    def test_import_feedback_ui_and_errors(self):
+        for kw in ('id="importStatus"', "importBusy", "导入中…", "AbortController",
+                   "请求超时（60秒）", "impBtn", "请先选择要导入的配置文件",
+                   "请先填写配置链接"):
+            self.assertIn(kw, pw.INDEX_HTML)
+        import urllib.request, urllib.error
+        tmp = tempfile.mkdtemp()
+        app = pw.App(tmp)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), pw.make_handler(app))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        def post(path, body):
+            req = urllib.request.Request(base + path, method="POST",
+                headers={"Content-Type": "application/json"},
+                data=json.dumps(body).encode())
+            try:
+                return 200, json.loads(urllib.request.urlopen(req, timeout=30).read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        try:
+            # 空输入/未选文件/坏内容/坏链接都明确报错，不静默
+            code, d = post("/api/import_config", {"text": "  "})
+            self.assertEqual(code, 500); self.assertIn("导入内容为空", d["error"])
+            code, d = post("/api/import_config", {"text": '{"foo": 1}'})
+            self.assertEqual(code, 500); self.assertIn("未识别出可导入的源", d["error"])
+            code, d = post("/api/import_config", {"url": "http://127.0.0.1:1/x.json"})
+            self.assertEqual(code, 500); self.assertIn("配置链接拉取失败", d["error"])
+            code, d = post("/api/upload_py", {"files": []})
+            self.assertEqual(code, 500); self.assertIn("未选择 py 文件", d["error"])
+            code, d = post("/api/import_snapshot", {"data": ""})
+            self.assertEqual(code, 500); self.assertIn("未选择快照文件", d["error"])
+            # 粘贴容错配置导入成功有计数，重复导入报重复不报错
+            code, d = post("/api/import_config", {"text": self.ATSUSHI_SHAPE})
+            self.assertEqual(code, 200)
+            self.assertEqual((d["format"], d["added"], d["registered"]), ("TVBox配置", 2, 3))
+            code, d = post("/api/import_config", {"text": self.ATSUSHI_SHAPE})
+            self.assertEqual(code, 200)
+            self.assertEqual((d["added"], d["duplicate_sources"]), (0, 2))
+        finally:
+            srv.shutdown()
