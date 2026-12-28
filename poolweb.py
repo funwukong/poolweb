@@ -146,24 +146,51 @@ def fetch_text(url, timeout=20, max_bytes=MAX_CONFIG_BYTES):
     return data.decode("utf-8", "replace"), code
 
 GITHUB_MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/", "https://mirror.ghproxy.com/")
+def _looks_importable(text, origin=""):
+    """校验拉回的内容形态是否可导入，防止镜像/网关的 HTML 错误页、
+    错误 JSON 被当配置接受（rebuild6 回归：直连慢被放弃后镜像错误页
+    抢先返回，解析 0 源，导入看起来不行）。"""
+    if not text or not text.strip():
+        return False
+    low = text.lstrip()[:200].lower()
+    if low.startswith(("<!doctype", "<html", "<head", "<body")):
+        return False
+    try:
+        parsed = parse_any_format(text, origin)
+    except Exception:
+        return False
+    if parsed.get("sources") or parsed.get("warehouses"):
+        return True
+    # 只有登记项的合法形态（纯 jar/lives 的 TVBox、m3u 直播）也接受；
+    # txt 兜底解析出的登记多为错误页碎片，不接受
+    return bool(parsed.get("registry")) and parsed.get("format") not in (
+        "unknown", "txt源列表", "单个源地址")
+
 def fetch_config_text(url, fetcher=None):
-    """导入配置拉取：直连优先；GitHub raw/github 链接直连失败或超时时自动走
-    常用镜像兜底（国内 raw.githubusercontent 常拉不到，看起来像导入没动静）。
-    返回 (text, 说明)；全部失败抛 ValueError 并逐路点名。"""
+    """导入配置拉取：直连优先且给足时间（rebuild2 口径 20 秒，这里 25 秒）；
+    GitHub 链接直连明确失败/超时/内容形态不对时才走镜像兜底，
+    每路返回都校验内容形态，错误页不接受、继续下一路；
+    镜像全失败后直连重试一次。返回 (text, 说明)；全失败逐路点名。"""
     fetcher = fetcher or fetch_text
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     is_github = host in ("raw.githubusercontent.com", "github.com")
-    attempts = [(url, "直连", 12 if is_github else 20)]
+    attempts = [(url, "直连", 25)]
     if is_github:
         attempts += [(m + url, "镜像 " + urllib.parse.urlparse(m).hostname, 10)
                      for m in GITHUB_MIRRORS]
+        attempts.append((url, "直连重试", 25))
     errs = []
     for u, label, timeout in attempts:
         try:
             text, _ = fetcher(u, timeout=timeout)
-            if text and text.strip():
-                return text, ("" if label == "直连" else f"直连失败，已通过{label}拉取")
-            errs.append(f"{label}返回空内容")
+            if not text or not text.strip():
+                errs.append(f"{label}返回空内容")
+                continue
+            if not _looks_importable(text, url):
+                errs.append(f"{label}返回内容无法识别（疑似错误页，已跳过）")
+                continue
+            return text, ("" if label.startswith("直连")
+                          else f"直连失败，已通过{label}拉取")
         except Exception as e:
             errs.append(f"{label}失败（{type(e).__name__}: {e}）")
     raise ValueError("配置链接拉取失败：" + "；".join(errs) +
@@ -1588,35 +1615,35 @@ img.poster{width:54px;height:76px;object-fit:cover;border-radius:4px;background:
 <script>
 let page=1;
 async function api(path,body,timeoutMs){const ctl=new AbortController();
- const timer=setTimeout(()=>ctl.abort(),timeoutMs||60000);let r;
+ const timer=setTimeout(()=>ctl.abort(),timeoutMs||120000);let r;
  try{r=await fetch(path,{method:body?'POST':'GET',signal:ctl.signal,
   headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})}
  catch(e){clearTimeout(timer);
-  throw new Error(e.name==='AbortError'?'请求超时（60秒），链接太慢或服务无响应，请重试':'网络请求失败：'+e.message)}
+  throw new Error(e.name==='AbortError'?'请求超时（'+Math.round((timeoutMs||120000)/1000)+'秒），链接太慢或服务无响应，请重试':'网络请求失败：'+e.message)}
  clearTimeout(timer);let d=null;const txt=await r.text();
  try{d=JSON.parse(txt)}catch(e){}
  if(!r.ok)throw new Error((d&&d.error)||('服务返回 '+r.status+(txt?('：'+txt.slice(0,200)):'')));
  if(d===null)throw new Error('服务返回了非 JSON 内容，导入未完成');
  return d}
 let impTimer=null;
-function importBusy(title){const box=document.getElementById('importStatus');box.style.display='block';
+function importBusy(title){try{const box=document.getElementById('importStatus');box.style.display='block';
  const t0=Date.now();
  const tick=()=>{box.innerHTML='<b>'+esc(title)+' 导入中…</b> 已等待 '+Math.round((Date.now()-t0)/1000)+
-  ' 秒（最长 60 秒，超时会报错）<div class="impbar"><i></i></div>'};
+  ' 秒（直连优先，慢链接请耐心等待，超时会报错）<div class="impbar"><i></i></div>'};
  tick();clearInterval(impTimer);impTimer=setInterval(tick,500);
  document.querySelectorAll('.impBtn').forEach(b=>b.disabled=true);
  document.getElementById('importResult').style.display='none';
- box.scrollIntoView({behavior:'smooth',block:'nearest'})}
-function importDone(ok,title){clearInterval(impTimer);
+ try{box.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(e){}}catch(e){}}
+function importDone(ok,title){try{clearInterval(impTimer);
  document.querySelectorAll('.impBtn').forEach(b=>b.disabled=false);
  const box=document.getElementById('importStatus');
  box.innerHTML=ok?('<b class="ok">'+esc(title)+' 导入完成</b>，结果见下方')
-                 :('<b class="bad">'+esc(title)+' 导入失败</b>，原因见下方')}
+                 :('<b class="bad">'+esc(title)+' 导入失败</b>，原因见下方')}catch(e){try{document.querySelectorAll('.impBtn').forEach(b=>b.disabled=false)}catch(_){}}}
 async function runImport(title,fn){importBusy(title);
  try{const r=await fn();importDone(true,title);return r}
  catch(e){importDone(false,title);showImportError(title,e);return null}}
 function log(m){document.getElementById('log').textContent+=m+'\\n'}
-function showImportResult(title,r){
+function showImportResult(title,r){try{
  const box=document.getElementById('importResult');box.style.display='block';
  const rows=[r];(r.warehouses||[]).forEach(w=>{if(!w.error)rows.push(w)});
  const sum=k=>rows.reduce((a,x)=>a+(x[k]||0),0);
@@ -1636,10 +1663,10 @@ function showImportResult(title,r){
  (r.warehouses||[]).forEach(w=>{h+='多仓「'+esc(w.warehouse)+'」：'+(w.error?('失败 '+esc(w.error)):('新增源 '+(w.added||0)+' 个，登记 '+(w.registered||0)+' 个'))+'<br>'});
  if(r.results)h+=r.results.map(x=>esc(x.filename)+'：'+(x.ok?('成功'+(x.added?'（新增源）':'（重复）')):('失败 '+esc(x.error)))).join('<br>');
  box.innerHTML=h;log('导入结果已显示在导入区');
- box.scrollIntoView({behavior:'smooth',block:'nearest'})}
-function showImportError(title,e){const box=document.getElementById('importResult');box.style.display='block';
+ try{box.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(e){}}catch(e){try{log('导入结果显示异常:'+e.message)}catch(_){}}}
+function showImportError(title,e){try{const box=document.getElementById('importResult');box.style.display='block';
  box.innerHTML='<b>导入结果：'+esc(title)+' 失败</b><br><span class="bad">'+esc(e.message)+'</span>';log('错误:'+e.message);
- box.scrollIntoView({behavior:'smooth',block:'nearest'})}
+ try{box.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(_){}}catch(_){}}
 async function refresh(){const s=await api('/api/stats');
  document.getElementById('stats').textContent=`源 ${s.sources}(启用${s.enabled}) · 片目 ${s.videos} · 对应关系 ${s.video_sources} · 分类 `+
  s.cats.map(c=>c.cat+':'+c.n).join(' ');
@@ -1943,7 +1970,7 @@ def make_handler(app):
                 p = urllib.parse.urlparse(self.path).path
                 body = self.read_json()
                 if p == "/api/import_config":
-                    deadline = time.time() + 55
+                    deadline = time.time() + 110
                     if (body.get("url") or "").strip():
                         origin = body["url"].strip()
                         text, fetch_note = fetch_config_text(origin)
@@ -1965,13 +1992,13 @@ def make_handler(app):
                         report["fetch_note"] = fetch_note
                     if not report["added"] and report["duplicate_sources"]:
                         report["note"] = "全部为已导入过的重复源，未新增（源已在列表中）"
-                    # 多仓 urls 展开一层，整体 55 秒截止，超时逐仓点名不挂死
+                    # 多仓 urls 展开一层，整体 110 秒截止，超时逐仓点名不挂死
                     wh_reports = []
                     for wh in parsed.get("warehouses") or []:
                         remain = deadline - time.time()
                         if remain < 3:
                             wh_reports.append({"warehouse": wh["name"] or wh["url"],
-                                               "error": "导入总时长超限（55秒），该仓未拉取，请单独导入该仓链接"})
+                                               "error": "导入总时长超限（110秒），该仓未拉取，请单独导入该仓链接"})
                             continue
                         try:
                             wh_text, _note = fetch_config_text(wh["url"])

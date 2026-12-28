@@ -686,7 +686,7 @@ class TestImportFeedbackRebuild5(unittest.TestCase):
         self.assertEqual(len(r["warehouses"]), 1)
     def test_import_feedback_ui_and_errors(self):
         for kw in ('id="importStatus"', "importBusy", "导入中…", "AbortController",
-                   "请求超时（60秒）", "impBtn", "请先选择要导入的配置文件",
+                   "请求超时（", "impBtn", "请先选择要导入的配置文件",
                    "请先填写配置链接"):
             self.assertIn(kw, pw.INDEX_HTML)
         import urllib.request, urllib.error
@@ -746,7 +746,7 @@ class TestCjShapeRebuild6(unittest.TestCase):
             calls.append(url)
             if "raw.githubusercontent.com" in url and "gh-proxy" not in url:
                 raise TimeoutError("timed out")
-            return '{"sites":[]}', 200
+            return '{"sites":[{"name":"采集A","type":1,"api":"https://example.com/api.php/provide/vod/"}]}', 200
         text, note = pw.fetch_config_text(
             "https://raw.githubusercontent.com/ge6bu6/1/refs/heads/main/cj.json", fetcher=fake)
         self.assertIn("sites", text)
@@ -758,3 +758,55 @@ class TestCjShapeRebuild6(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             pw.fetch_config_text("https://example.com/cfg.json", fetcher=fail)
         self.assertIn("粘贴导入", str(cm.exception))
+
+
+class TestImportRegressionRebuild7(unittest.TestCase):
+    """rebuild7：rebuild2 可导入 cj、rebuild6 不行。根因=直连超时 20->12 秒
+    放弃慢直连 + 镜像错误页不校验抢先返回。修复=直连 25 秒、内容校验、
+    镜像全坏直连重试、前端状态异常不阻断。"""
+    URL = "https://raw.githubusercontent.com/ge6bu6/1/refs/heads/main/cj.json"
+    CJ = TestCjShapeRebuild6.CJ_SHAPE
+    def test_slow_direct_not_abandoned(self):
+        calls = []
+        def fake(url, timeout=20):
+            calls.append((url, timeout))
+            if timeout < 15:
+                raise TimeoutError("timed out")
+            return self.CJ, 200
+        text, note = pw.fetch_config_text(self.URL, fetcher=fake)
+        self.assertEqual(note, "")
+        self.assertEqual(len(calls), 1)  # 直连给足时间，不抢跑镜像
+        self.assertGreaterEqual(calls[0][1], 20)
+        self.assertEqual(len(pw.parse_any_format(text, self.URL)["sources"]), 3)
+    def test_mirror_error_page_skipped(self):
+        def fake(url, timeout=20):
+            if url == self.URL:
+                raise ConnectionError("reset")
+            if "gh-proxy.com" in url:
+                return "<html><title>502</title>error</html>", 200
+            if "ghfast" in url:
+                return '{"error":"not found"}', 200
+            return self.CJ, 200
+        text, note = pw.fetch_config_text(self.URL, fetcher=fake)
+        self.assertIn("mirror.ghproxy.com", note)
+        self.assertEqual(len(pw.parse_any_format(text, self.URL)["sources"]), 3)
+    def test_mirrors_bad_direct_retry(self):
+        state = {"direct": 0}
+        def fake(url, timeout=20):
+            if url == self.URL:
+                state["direct"] += 1
+                if state["direct"] == 1:
+                    raise TimeoutError("slow")
+                return self.CJ, 200
+            return "<html>blocked</html>", 200
+        text, note = pw.fetch_config_text(self.URL, fetcher=fake)
+        self.assertEqual(note, "")
+        self.assertEqual(state["direct"], 2)
+    def test_looks_importable(self):
+        self.assertTrue(pw._looks_importable(self.CJ, self.URL))
+        self.assertFalse(pw._looks_importable("<html>502</html>", self.URL))
+        self.assertFalse(pw._looks_importable('{"error":"x"}', self.URL))
+        self.assertFalse(pw._looks_importable('{"sites":[]}', self.URL))
+        self.assertTrue(pw._looks_importable(
+            '{"sites":[{"name":"j","api":"csp_X"}]}', self.URL))
+
